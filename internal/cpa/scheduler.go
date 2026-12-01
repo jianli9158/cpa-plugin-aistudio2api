@@ -78,7 +78,7 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 		if isCandidateStatusIneligible(cand) {
 			continue
 		}
-		accID := extractAccountIDFromAuth(nil, cand.Metadata, cand.Attributes)
+		accID := strings.ToLower(strings.TrimSpace(extractAccountIDFromAuth(nil, cand.Metadata, cand.Attributes)))
 		if accID == "" && strings.Contains(cand.ID, "@") {
 			accID = strings.ToLower(strings.TrimSpace(cand.ID))
 		}
@@ -167,6 +167,9 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 
 		// If all accounts in the pool are cooling down for this model and cooldown exceeds 60s, report 429 cooldown
 		if totalEligible == 0 && !groups.EarliestCooldown.Until.IsZero() && time.Until(groups.EarliestCooldown.Until) > time.Minute {
+			if len(aistudioCandidates) < len(req.Candidates) {
+				return pluginapi.SchedulerPickResponse{Handled: false}, nil
+			}
 			rejectCode := "rate_limit_exceeded"
 			if strings.HasPrefix(groups.EarliestCooldown.Reason, aistudio.AccountRejectionKind) {
 				rejectCode = "account_unavailable"
@@ -328,8 +331,10 @@ func (p *Plugin) handleQuotaFetch(raw []byte) (any, error) {
 		var earliestReset time.Time
 		var primaryReason string
 		for scope, cd := range matched.Cooldowns {
-			if !cd.Until.IsZero() && now.After(cd.Until) {
-				_ = rt.Admin.ClearCooldown(p.ctx, matched.ID, scope)
+			if !cd.Active(now) {
+				if !cd.Until.IsZero() && now.After(cd.Until) {
+					_ = rt.Admin.ClearCooldown(p.ctx, matched.ID, scope)
+				}
 				continue
 			}
 			activeCooldowns[scope] = cd
@@ -339,7 +344,7 @@ func (p *Plugin) handleQuotaFetch(raw []byte) (any, error) {
 			}
 		}
 
-		if matched.State == aistudio.AccountAuthRequired || matched.State == aistudio.AccountRestricted || !matched.Enabled {
+		if matched.State == aistudio.AccountAuthRequired || matched.State == aistudio.AccountRestricted || matched.State == aistudio.AccountUnavailable || !matched.Enabled {
 			remaining = 0.0
 			desc = "账户需要重新登录、服务受限或已停用"
 			if matched.Message != "" {

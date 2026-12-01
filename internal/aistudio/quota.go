@@ -68,7 +68,7 @@ func (c CooldownState) Active(now time.Time) bool {
 }
 // rejects 判断上游在拒绝记录有效期内以套餐限额或每日限额拒绝过不大于 size 的请求
 func (c CooldownState) rejects(size int64, now time.Time) bool {
-	return now.Before(c.RejectedUntil) && size >= c.RejectedSize
+	return size > 0 && c.RejectedSize > 0 && now.Before(c.RejectedUntil) && size >= c.RejectedSize
 }
 
 
@@ -109,19 +109,20 @@ func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 			break
 		}
 	}
+	reset, hasReset := usageLimitReset(message)
+	isPlan := hasReset || rpcError.PerUserQuota || strings.Contains(message, "reached your usage limit")
 	if zeroQuotaLimit(rpcError.Message) {
 		kind = "无配额"
+	} else if kind == "短期限额" && isPlan {
+		kind = PlanLimitKind
 	}
 	escalate := false
 	if rpcError.RetryDelay > 0 {
 		until = now.Add(rpcError.RetryDelay)
-	} else if reset, ok := usageLimitReset(message); ok {
-		until, kind = now.Add(reset), PlanLimitKind
-	} else if kind == "短期限额" {
+	} else if kind == PlanLimitKind && hasReset {
+		until = now.Add(reset)
+	} else if kind == PlanLimitKind || kind == "短期限额" {
 		escalate = true
-		if rpcError.PerUserQuota || strings.Contains(message, "reached your usage limit") {
-			kind = PlanLimitKind
-		}
 	}
 	return QuotaCooldown{Until: until, Global: global, Kind: kind, Reason: kind + ": " + err.Error(), Escalate: escalate}, true
 }
