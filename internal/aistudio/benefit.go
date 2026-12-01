@@ -65,7 +65,7 @@ func (tier BenefitTier) HeaderValue() string {
 // setBenefitTier 记录账户的权益等级
 func (c *Client) setBenefitTier(accountID string, tier BenefitTier) {
 	c.tierMu.Lock()
-	c.tiers[accountID] = tier
+	c.tiers[strings.TrimSpace(accountID)] = tier
 	c.tierMu.Unlock()
 }
 
