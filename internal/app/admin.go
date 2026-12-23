@@ -347,8 +347,14 @@ func (admin *runtimeAdmin) accountIDs() map[string]string {
 func accountRestricted(email string, reason string) error {
 	return &adminOperationError{status: http.StatusForbidden, code: "account_restricted", message: fmt.Sprintf("%s 服务受限，未导入：%s", email, reason)}
 }
-func (admin *runtimeAdmin) ImportChromeAccounts(context.Context, api.ChromeImportInput) ([]api.AdminAccount, error) {
-	return nil, invalidAccount(fmt.Errorf("插件模式不支持读取本机浏览器，请粘贴 Cookie 或 StorageState 导入"))
+func (admin *runtimeAdmin) ImportChromeAccountBatch(_ context.Context, input api.ChromeImportInput, update func(int, func(*api.AccountTaskItem))) {
+	const msg = "插件模式不支持读取本机浏览器，请粘贴 Cookie 或 StorageState 导入"
+	for index := range input.AccountIDs {
+		update(index, func(item *api.AccountTaskItem) {
+			item.Step, item.Note = "", ""
+			item.State, item.Code, item.Error = "failed", "invalid_account", msg
+		})
+	}
 }
 
 // ImportAccountState 导入远程配对上传或 Cookie 导入的认证状态与 Camoufox 指纹，未给标签时以 Cookie 中第 auth_user 个会话登录的账户邮箱为标签
@@ -761,7 +767,11 @@ func (admin *runtimeAdmin) DeleteAccount(ctx context.Context, accountID string) 
 			if workerErr := admin.workers.Reset(account.ID); workerErr != nil {
 				return workerErr
 			}
-			return admin.store.Delete(account)
+			if deleteErr := admin.store.Delete(account); deleteErr != nil {
+				return deleteErr
+			}
+			clearPairingRenewalCache(account.Directory)
+			return nil
 		})
 		return removeErr
 	})
@@ -1161,17 +1171,19 @@ func (admin *runtimeAdmin) loginRequest(account *aistudio.Account, directory str
 }
 
 func adminAccountDTO(status aistudio.AccountStatus) api.AdminAccount {
+	renewedAt, hasRenewal := pairingRenewalState(status.Directory)
 	account := api.AdminAccount{
 		ID: status.ID, Label: status.Label, Note: status.Note, Enabled: status.Enabled, State: string(status.State),
 		Proxy: status.Proxy, Egress: status.Egress, Locale: status.Locale, Timezone: status.Timezone,
-		Models: status.Models, BenefitTier: status.BenefitTier, Message: status.Message,
-		PairingRenewedAt: pairingRenewedAt(status.Directory),
+		Models: append([]string{}, status.Models...), BenefitTier: status.BenefitTier, Message: status.Message,
+		AddedAt:          status.AddedAt,
+		PairingRenewedAt: renewedAt,
 		Transition:       string(status.Transition), ActiveRequests: status.ActiveRequests, CatalogError: status.CatalogError,
 		TransitionStep:       string(status.TransitionStep), TransitionIndex: status.TransitionIndex, TransitionTotal: status.TransitionTotal,
 		VerificationRequired: status.VerificationRequired,
-		DeviceBoundSession:   status.DeviceBoundSession && !hasPairingRenewal(status.Directory),
+		DeviceBoundSession:   status.DeviceBoundSession && !hasRenewal,
 		MigratedModels:       status.MigratedModels,
-		CallableModels:       status.CallableModels,
+		CallableModels:       append([]string{}, status.CallableModels...),
 	}
 	if status.Transition != "" {
 		account.TransitionSince = &status.TransitionSince
@@ -1250,7 +1262,7 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		NonstreamKeepalive:   value.NonstreamKeepalive, FakeStream: value.FakeStream, YouTubeLinks: value.YouTubeLinks,
 		StripThoughtSignatures: value.StripThoughtSignatures,
 		SearchModelAliases:     value.SearchModelAliases, DiscoverHiddenModels: value.DiscoverHiddenModels, GoogleSearch: value.GoogleSearch,
-		ContinuationRewrite: value.ContinuationRewrite, ContinuationPrompt: strings.TrimSpace(value.ContinuationPrompt),
+		ContinuationRewrite: value.ContinuationRewrite, ContinuationPrompt: strings.TrimSpace(value.ContinuationPrompt), OutputContinuationStep: value.OutputContinuationStep,
 		ReplyTool: value.ReplyTool, UserMessageRewrite: strings.ToLower(strings.TrimSpace(value.UserMessageRewrite)), ThinkingGuard: value.ThinkingGuard,
 		FirstEventHedge: strings.ToLower(strings.TrimSpace(value.FirstEventHedge)), FirstEventHedgeModels: strings.TrimSpace(value.FirstEventHedgeModels), FirstEventTimeout: strings.ToLower(strings.TrimSpace(value.FirstEventTimeout)), AuthStates: value.AuthStates, ListenAddr: value.ListenAddr, PreviewListenAddr: value.PreviewListenAddr,
 		ProxyAPIKey: value.APIKey, Proxy: value.Proxy, InitTimeout: initTimeout, RequestTimeout: requestTimeout,
@@ -1262,8 +1274,13 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		MaxAccountSwitches:     value.MaxAccountSwitches,
 		AccountSwitchInterval:  strings.ToLower(strings.TrimSpace(value.AccountSwitchInterval)),
 		MaxQuotaSwitches:       strings.ToLower(strings.TrimSpace(value.MaxQuotaSwitches)),
+		MaxHighDemandSwitches:  strings.ToLower(strings.TrimSpace(value.MaxHighDemandSwitches)),
+		FileSharing:            value.FileSharing,
+		FileSharingUploads:     value.FileSharingUploads,
+		FileSharingVideos:      value.FileSharingVideos,
 		UpstreamChannels:       value.UpstreamChannels,
 		ModelMapping:           strings.TrimSpace(value.ModelMapping),
+		ModelGroups:            strings.TrimSpace(value.ModelGroups),
 		ModelChannels:          strings.TrimSpace(value.ModelChannels),
 		ModelAccounts:          strings.TrimSpace(value.ModelAccounts),
 		APIKeyAccounts:         strings.TrimSpace(value.APIKeyAccounts),
@@ -1322,6 +1339,11 @@ func (admin *runtimeAdmin) Cooldowns(context.Context) ([]api.AdminCooldown, erro
 			if key == "*" || !cooldown.Active(now) {
 				continue
 			}
+			if key == aistudio.SearchCooldownScope {
+				effective[key] = cooldown
+				scopes[key] = key
+				continue
+			}
 			modelID, build := strings.CutPrefix(key, string(aistudio.ChannelBuild)+":")
 			if _, ok := models[modelID]; !ok && !build {
 				continue
@@ -1340,7 +1362,9 @@ func (admin *runtimeAdmin) Cooldowns(context.Context) ([]api.AdminCooldown, erro
 			cooldown := effective[key]
 			channel := string(aistudio.ChannelPlayground)
 			modelID, build := strings.CutPrefix(key, string(aistudio.ChannelBuild)+":")
-			if build {
+			if key == aistudio.SearchCooldownScope {
+				channel = aistudio.SearchCooldownScope
+			} else if build {
 				channel = string(aistudio.ChannelBuild)
 			} else if admin.pool.AssistantModel(modelID) {
 				channel = string(aistudio.ChannelAssistant)
@@ -1463,15 +1487,20 @@ func openAdminEvents(
 			switch event.Type {
 			case "status", "models", "accounts", "cooldowns":
 				data := event.Data
+				isStatus := false
 				if status, ok := data.(api.AdminStatus); ok {
 					status.Time = time.Time{}
 					data = status
+					isStatus = true
 				}
 				encoded, err := json.Marshal(data)
 				if err == nil && bytes.Equal(encoded, sent[event.Type]) {
 					return true
 				}
 				sent[event.Type] = encoded
+				if err == nil && !isStatus {
+					event.Data = json.RawMessage(encoded)
+				}
 			}
 			select {
 			case events <- event:
@@ -1513,17 +1542,17 @@ func openAdminEvents(
 			}
 			scheduleRefresh()
 		}
-		for {
+		syncChanged := func() {
 			if current := source.AccountsChanged(); current != changed {
 				changed = current
 				refreshAccounts = true
 				scheduleRefresh()
 			}
+		}
+		for {
 			select {
 			case <-changed:
-				changed = source.AccountsChanged()
-				refreshAccounts = true
-				scheduleRefresh()
+				syncChanged()
 			case event, ok := <-live:
 				if !ok {
 					return
@@ -1531,8 +1560,11 @@ func openAdminEvents(
 				if !send(event) {
 					return
 				}
-				if event.Type == "request" {
+				switch event.Type {
+				case "request":
 					scheduleRequestRefresh(event)
+				case "status", "accounts", "models":
+					syncChanged()
 				}
 			case <-refresh:
 				refresh = nil
@@ -1616,7 +1648,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		NonstreamKeepalive:   cfg.NonstreamKeepalive, FakeStream: cfg.FakeStream, YouTubeLinks: cfg.YouTubeLinks,
 		StripThoughtSignatures: cfg.StripThoughtSignatures,
 		SearchModelAliases:     cfg.SearchModelAliases, DiscoverHiddenModels: cfg.DiscoverHiddenModels, GoogleSearch: cfg.GoogleSearch,
-		ContinuationRewrite: cfg.ContinuationRewrite, ContinuationPrompt: cfg.ContinuationPrompt,
+		ContinuationRewrite: cfg.ContinuationRewrite, ContinuationPrompt: cfg.ContinuationPrompt, OutputContinuationStep: cfg.OutputContinuationStep,
 		ReplyTool: cfg.ReplyTool, UserMessageRewrite: cfg.UserMessageRewrite, ThinkingGuard: cfg.ThinkingGuard,
 		FirstEventHedge: cfg.FirstEventHedge, FirstEventHedgeModels: cfg.FirstEventHedgeModels, FirstEventTimeout: cfg.FirstEventTimeout, AuthStates: cfg.AuthStates, ListenAddr: cfg.ListenAddr, APIKey: cfg.ProxyAPIKey,
 		ActiveListenAddr: cfg.ListenAddr, ActiveAPIKey: cfg.ProxyAPIKey,
@@ -1630,8 +1662,13 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		MaxAccountSwitches:     cfg.MaxAccountSwitches,
 		AccountSwitchInterval:  cfg.AccountSwitchInterval,
 		MaxQuotaSwitches:       cfg.MaxQuotaSwitches,
+		MaxHighDemandSwitches:  cfg.MaxHighDemandSwitches,
+		FileSharing:            cfg.FileSharing,
+		FileSharingUploads:     cfg.FileSharingUploads,
+		FileSharingVideos:      cfg.FileSharingVideos,
 		UpstreamChannels:       cfg.UpstreamChannels,
 		ModelMapping:           cfg.ModelMapping,
+		ModelGroups:            cfg.ModelGroups,
 		ModelChannels:          cfg.ModelChannels,
 		ModelAccounts:          cfg.ModelAccounts,
 		APIKeyAccounts:         cfg.APIKeyAccounts,

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -69,6 +70,8 @@ type openAIVideoRequest struct {
 	Seconds        string `json:"seconds"`
 	Size           string `json:"size"`
 	InputReference string `json:"input_reference"`
+	// Share 覆盖设置里是否分享结果视频
+	Share *bool `json:"share"`
 }
 
 func (s *server) handleGeminiVideoCreate(w http.ResponseWriter, r *http.Request, model string) {
@@ -87,10 +90,18 @@ func (s *server) handleGeminiVideoCreate(w http.ResponseWriter, r *http.Request,
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
 	}
+	share, err := uploadShare(r.URL.Query().Get("share"))
+	if err != nil {
+		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+		return
+	}
 	ids := make([]string, 0, count*len(videoRequests))
+	ends := make(videoTaskEnds, count*len(videoRequests))
 create:
 	for _, videoRequest := range videoRequests {
 		videoRequest = normalizeVideoDefaults(videoRequest)
+		videoRequest.Share = share
+		videoRequest.Finished = ends.send
 		for range count {
 			operation, createErr := service.GenerateVideo(r.Context(), videoRequest)
 			if createErr != nil {
@@ -106,7 +117,7 @@ create:
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, officialOrder("gemini", map[string]any{"name": "operations/" + strings.Join(ids, videoOperationSeparator)}))
+	writeVideoTasks(w, r, officialOrder("gemini", map[string]any{"name": "operations/" + strings.Join(ids, videoOperationSeparator)}), ends, len(ids))
 }
 
 // maxVideoCount 是 Gemini numberOfVideos 与 sampleCount 的上限
@@ -262,9 +273,11 @@ func (s *server) handleGeminiVideoOperation(w http.ResponseWriter, r *http.Reque
 		failure = cmp.Or(failure, operation.Failure)
 		missing = cmp.Or(missing, operation.Missing)
 		if operation.Done && operation.File != nil {
-			samples = append(samples, map[string]any{"video": map[string]any{
-				"uri": geminiVideoURI(r, operation.File.ID), "mimeType": "video/mp4",
-			}})
+			video := map[string]any{"uri": geminiVideoURI(r, operation.File.ID), "mimeType": "video/mp4"}
+			if operation.Shared {
+				video["driveLink"] = aistudio.DriveFileLink(operation.File.ID)
+			}
+			samples = append(samples, map[string]any{"video": video})
 		}
 	}
 	response := map[string]any{"name": "operations/" + operationID, "done": done}
@@ -309,6 +322,8 @@ func (s *server) handleOpenAIVideoCreate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	videoRequest = normalizeVideoDefaults(videoRequest)
+	ends := make(videoTaskEnds, 1)
+	videoRequest.Finished = ends.send
 	operation, err := service.GenerateVideo(r.Context(), videoRequest)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -316,7 +331,37 @@ func (s *server) handleOpenAIVideoCreate(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, officialOrder("openai", openAIVideoObject(operation)))
+	writeVideoTasks(w, r, officialOrder("openai", openAIVideoObject(operation)), ends, 1)
+}
+
+// videoTaskEnd 是一个后台视频任务结束时的生成用量与错误
+type videoTaskEnd struct {
+	usage *aistudio.Usage
+	err   error
+}
+
+// videoTaskEnds 收集本请求创建的后台视频任务的结束结果，容量不小于创建的任务数
+type videoTaskEnds chan videoTaskEnd
+
+func (ends videoTaskEnds) send(usage *aistudio.Usage, err error) {
+	ends <- videoTaskEnd{usage: usage, err: err}
+}
+
+// writeVideoTasks 写出任务对象后在本请求内等待本请求创建的 count 个后台视频任务结束，把生成用量之和与错误记入本请求的访问日志
+func writeVideoTasks(w http.ResponseWriter, r *http.Request, payload any, ends videoTaskEnds, count int) {
+	DetachAccessLog(r.Context())
+	var body bytes.Buffer
+	_ = payload.(jsonStreamWriter).WriteJSONTo(&body)
+	writeClosingJSON(w, body.Bytes())
+	usages := make([]*aistudio.Usage, 0, count)
+	errs := make([]error, 0, count)
+	for range count {
+		end := <-ends
+		usages = append(usages, end.usage)
+		errs = append(errs, end.err)
+	}
+	SetAccessLogGenerationResult(r.Context(), sumUsage(usages), 0)
+	SetAccessLogError(r.Context(), errors.Join(errs...))
 }
 
 func parseOpenAIVideoRequest(r *http.Request) (openAIVideoRequest, *aistudio.VideoImage, error) {
@@ -347,6 +392,9 @@ func parseOpenAIVideoRequest(r *http.Request) (openAIVideoRequest, *aistudio.Vid
 		request.Prompt = r.FormValue("prompt")
 		request.Seconds = r.FormValue("seconds")
 		request.Size = r.FormValue("size")
+		if request.Share, err = uploadShare(r.FormValue("share")); err != nil {
+			return request, nil, err
+		}
 		file, header, err := r.FormFile("input_reference")
 		if err == nil {
 			defer file.Close()
@@ -390,7 +438,7 @@ func (request openAIVideoRequest) toVideoRequest(image *aistudio.VideoImage) (ai
 	}
 	return aistudio.VideoRequest{
 		Model: request.Model, Prompt: request.Prompt, DurationSeconds: duration,
-		AspectRatio: aspectRatio, Resolution: resolution, StartImage: image,
+		AspectRatio: aspectRatio, Resolution: resolution, StartImage: image, Share: request.Share,
 	}, nil
 }
 
@@ -518,6 +566,9 @@ func openAIVideoObject(operation aistudio.VideoOperation) map[string]any {
 	}
 	if operation.Failure != nil {
 		object["error"] = map[string]any{"code": "video_generation_failed", "message": publicReason(operation.Failure)}
+	}
+	if operation.Shared && operation.File != nil {
+		object["drive_link"] = aistudio.DriveFileLink(operation.File.ID)
 	}
 	return object
 }

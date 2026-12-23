@@ -1692,8 +1692,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.3.0" {
-		t.Fatalf("expected plugin version 1.3.0, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.3.1" {
+		t.Fatalf("expected plugin version 1.3.1, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -1733,5 +1733,87 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	rt.PublicHandler().ServeHTTP(rec, req)
 	if rec.Code == http.StatusNotFound {
 		t.Fatalf("expected /v1/audio/transcriptions to be routed, got 404")
+	}
+}
+
+func TestModelGroupsAndV042ConfigOptions(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+
+	raw := []byte(
+		"data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\n" +
+			"waa_backend: spidermonkey\n" +
+			"auto_start: false\n" +
+			"sync_auth_files: false\n" +
+			"model_groups: \"smart:gemini-3.1-pro-preview|gemini-3.8-flash\"\n" +
+			"max_high_demand_switches: \"2\"\n" +
+			"output_continuation_step: 65536\n" +
+			"file_sharing: true\n",
+	)
+	p := cpa.NewPlugin(nil)
+	t.Cleanup(func() { _, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil) })
+
+	regReq, _ := json.Marshal(map[string]any{"config_yaml": raw, "schema_version": pluginabi.SchemaVersion})
+	regRes, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq)
+	if err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+	rawReg, _ := json.Marshal(regRes)
+	var parsedReg struct {
+		Metadata pluginapi.Metadata `json:"metadata"`
+	}
+	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
+		t.Fatalf("decode registration: %v", err)
+	}
+	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
+	for _, f := range parsedReg.Metadata.ConfigFields {
+		fields[f.Name] = true
+	}
+	for _, required := range []string{"model_groups", "max_high_demand_switches", "output_continuation_step", "file_sharing"} {
+		if !fields[required] {
+			t.Fatalf("expected ConfigField %q in plugin registration", required)
+		}
+	}
+
+	// Model group appears in static catalog and routes to aistudio2api.
+	staticRes, err := p.HandleMethod(pluginabi.MethodModelStatic, []byte(`{}`))
+	if err != nil {
+		t.Fatalf("model.static failed: %v", err)
+	}
+	foundGroup := false
+	for _, m := range staticRes.(pluginapi.ModelResponse).Models {
+		if m.ID == "smart" {
+			foundGroup = true
+			break
+		}
+	}
+	if !foundGroup {
+		t.Fatalf("expected model group %q in static catalog", "smart")
+	}
+
+	routeReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel:     "smart(high)",
+		AvailableProviders: []string{"aistudio2api"},
+	})
+	routeRes, err := p.HandleMethod(pluginabi.MethodModelRoute, routeReq)
+	if err != nil {
+		t.Fatalf("model.route failed: %v", err)
+	}
+	rResp := routeRes.(pluginapi.ModelRouteResponse)
+	if !rResp.Handled || rResp.TargetModel != "smart(high)" {
+		t.Fatalf("expected model group route handled with TargetModel=smart(high), got %+v", rResp)
+	}
+
+	// Live Interactions route is mounted (non-404 on PublicHandler).
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() failed: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "http://aistudio2api.local/v1beta/interactions/live-id/auth_tokens", strings.NewReader("{}"))
+	rt.PublicHandler().ServeHTTP(rec, req)
+	if rec.Code == http.StatusNotFound && strings.TrimSpace(rec.Body.String()) == "404 page not found" {
+		t.Fatalf("expected /v1beta/interactions/{id}/auth_tokens to be mounted, got generic 404")
 	}
 }

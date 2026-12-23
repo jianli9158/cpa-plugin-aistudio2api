@@ -109,7 +109,7 @@ func TestToolSchemaKeepsFileTools(t *testing.T) {
 		{Name: "Write", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`)},
 	}}
 	before, _ := json.Marshal(tools)
-	wire, _, err := encodeRequestedTools(tools)
+	wire, _, err := encodeRequestedToolsWithNames(tools, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,13 @@ func TestToolSchemaLongFunctionNames(t *testing.T) {
 	for _, name := range names {
 		functions = append(functions, FunctionDeclaration{Name: name, Parameters: json.RawMessage(`{"type":"object"}`)})
 	}
-	wire, _, err := encodeRequestedTools(Tools{Functions: functions})
+	historyContents := []Content{
+		{Role: RoleUser, Parts: []Part{{Text: "run"}}},
+		{Role: RoleAssistant, Parts: []Part{{FunctionCall: &FunctionCall{ID: "call-1", Name: names[0], Arguments: json.RawMessage(`{}`)}}}},
+		{Role: RoleUser, Parts: []Part{{FunctionResult: &FunctionResult{ID: "call-1", Name: names[0], Content: json.RawMessage(`{"ok":true}`)}}}},
+	}
+	functionNames, originals := buildFunctionNameMap(functions, historyContents)
+	wire, _, err := encodeRequestedToolsWithNames(Tools{Functions: functions}, functionNames)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,11 +151,7 @@ func TestToolSchemaLongFunctionNames(t *testing.T) {
 	if len(sent[0]) > 63 || len(sent[1]) > 63 || sent[0] == sent[1] || sent[2] != "Read" {
 		t.Fatalf("声明的函数名 %q", sent)
 	}
-	contents, err := encodeContents([]Content{
-		{Role: RoleUser, Parts: []Part{{Text: "run"}}},
-		{Role: RoleAssistant, Parts: []Part{{FunctionCall: &FunctionCall{ID: "call-1", Name: names[0], Arguments: json.RawMessage(`{}`)}}}},
-		{Role: RoleUser, Parts: []Part{{FunctionResult: &FunctionResult{ID: "call-1", Name: names[0], Content: json.RawMessage(`{"ok":true}`)}}}},
-	})
+	contents, err := encodeContentsWithNames(historyContents, functionNames)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +160,7 @@ func TestToolSchemaLongFunctionNames(t *testing.T) {
 		t.Fatalf("历史中的函数名与声明不一致: %s", history)
 	}
 	var received []string
-	emit := restoreFunctionNames(functions, func(event Event) error {
+	emit := restoreFunctionNamesMap(originals, func(event Event) error {
 		received = append(received, event.FunctionCall.Name)
 		return nil
 	})

@@ -37,7 +37,7 @@ type generationAdmin interface {
 	ChromeImportProfiles(context.Context) ([]api.ChromeImportProfile, error)
 	CookieBrowsers(context.Context) ([]api.CookieBrowser, error)
 	DiscoverCookieAccounts(context.Context, api.CookieImportInput) ([]api.CookieBrowser, error)
-	ImportChromeAccounts(context.Context, api.ChromeImportInput) ([]api.AdminAccount, error)
+	ImportChromeAccountBatch(context.Context, api.ChromeImportInput, func(int, func(*api.AccountTaskItem)))
 	ImportAccountState(context.Context, api.AccountStateInput) (api.AdminAccount, error)
 	RenewAccountCookies(ctx context.Context, accountID string, token string, cookies []aistudio.StateCookie) (api.AdminAccount, error)
 	UpdateAccount(context.Context, string, api.AccountInput) (api.AdminAccount, error)
@@ -389,6 +389,7 @@ type requestSettings struct {
 	googleSearch       bool
 	mediaOutput        string
 	mediaBaseURL       string
+	fileSharing        bool
 	replyTool          bool
 	userMessageRewrite string
 	thinkingGuard      bool
@@ -404,6 +405,7 @@ func requestSettingsOf(cfg config.Config) *requestSettings {
 		googleSearch:       cfg.GoogleSearch,
 		mediaOutput:        cfg.MediaOutput,
 		mediaBaseURL:       cfg.MediaBaseURL,
+		fileSharing:        cfg.FileSharing,
 		replyTool:          cfg.ReplyTool,
 		userMessageRewrite: cfg.UserMessageRewrite,
 		thinkingGuard:      cfg.ThinkingGuard,
@@ -431,6 +433,10 @@ func (manager *runtimeManager) searchSettings() (modelAliases, googleSearch bool
 func (manager *runtimeManager) mediaLinks() (bool, string) {
 	settings := manager.settings.Load()
 	return settings.mediaOutput == config.MediaOutputURL, settings.mediaBaseURL
+}
+
+func (manager *runtimeManager) fileSharing() bool {
+	return manager.settings.Load().fileSharing
 }
 
 // generation 返回当前生成服务实例并登记一次调用，调用结束时执行返回的函数；全局锁只在取得实例引用期间持有
@@ -690,9 +696,9 @@ func (manager *runtimeManager) DiscoverCookieAccounts(ctx context.Context, input
 	return current.admin.DiscoverCookieAccounts(ctx, input)
 }
 
-// ImportChromeAccounts 在当前生成服务批量导入 Chrome 账号
-func (manager *runtimeManager) ImportChromeAccounts(ctx context.Context, input api.ChromeImportInput) ([]api.AdminAccount, error) {
-	return manager.currentAdmin().ImportChromeAccounts(ctx, input)
+// ImportChromeAccountBatch 在当前生成服务并发导入所选 Chrome 账号（插件模式下显式拒绝本机浏览器读取）
+func (manager *runtimeManager) ImportChromeAccountBatch(ctx context.Context, input api.ChromeImportInput, update func(int, func(*api.AccountTaskItem))) {
+	manager.currentAdmin().ImportChromeAccountBatch(ctx, input, update)
 }
 
 // ImportAccountState 在当前生成服务导入远程配对或 Cookie 导入的账户
@@ -774,6 +780,7 @@ func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value ap
 		googleSearch:       updated.GoogleSearch,
 		mediaOutput:        updated.MediaOutput,
 		mediaBaseURL:       updated.MediaBaseURL,
+		fileSharing:        updated.FileSharing,
 		replyTool:          updated.ReplyTool,
 		userMessageRewrite: updated.UserMessageRewrite,
 		thinkingGuard:      updated.ThinkingGuard,

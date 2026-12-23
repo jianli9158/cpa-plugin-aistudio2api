@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -161,6 +162,10 @@ func interactionRouting(model Model, defaults GenerationDefaults, channel Channe
 		kind = 1
 	}
 	background := model.Capabilities["interaction_task"] || defaults.InteractionTask
+	// 语音模型通过 GenerateContent 发送音色与朗读风格，并取得带采样率的 PCM。
+	if kind == 2 && !background && model.Capabilities["speech_route"] && slices.Contains(model.Methods, "generateContent") {
+		return ResolveInteractionRouting(0, false)
+	}
 	return ResolveInteractionRouting(kind, background)
 }
 
@@ -514,6 +519,10 @@ func decodeModelRow(raw json.RawMessage, rowIndex int, intern *catalogInterner) 
 	}
 	if routing.IsModel() {
 		capabilities["interaction_model"] = true
+	}
+	if LiveInteractionModel(model) && !slices.Contains(model.Methods, "bidiGenerateContent") {
+		// 官网 Live 页经 createInteractionBidiStream 提供这类模型，目录不列方法；服务以标准 Live 端点提供
+		model.Methods = append(slices.Clip(model.Methods), "bidiGenerateContent")
 	}
 	defaults, err := decodeGenerationDefaults(row, path, raw, capabilities, routing)
 	if err != nil {

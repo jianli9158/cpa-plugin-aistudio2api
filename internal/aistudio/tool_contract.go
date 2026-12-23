@@ -3,15 +3,56 @@ package aistudio
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dlclark/regexp2/v2"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
+
+// compiledToolSchemaCache 按参数原文缓存已编译的严格 JSON Schema，current 满时转为 previous
+// 内嵌 Mutex 保护 current 与 previous，编译在锁外执行；缓存中的 *jsonschema.Schema 只读且并发安全
+var compiledToolSchemaCache = struct {
+	sync.Mutex
+	current, previous map[string]*jsonschema.Schema
+}{current: map[string]*jsonschema.Schema{}}
+
+func lookupCompiledToolSchema(raw json.RawMessage) (*jsonschema.Schema, bool) {
+	if len(raw) > toolSchemaCacheMaxBytes {
+		return nil, false
+	}
+	compiledToolSchemaCache.Lock()
+	defer compiledToolSchemaCache.Unlock()
+	if schema, ok := compiledToolSchemaCache.current[string(raw)]; ok {
+		return schema, true
+	}
+	if schema, ok := compiledToolSchemaCache.previous[string(raw)]; ok {
+		rememberCompiledToolSchemaLocked(string(raw), schema)
+		return schema, true
+	}
+	return nil, false
+}
+
+func rememberCompiledToolSchemaLocked(key string, schema *jsonschema.Schema) {
+	if len(compiledToolSchemaCache.current) >= toolSchemaCacheLimit {
+		compiledToolSchemaCache.previous, compiledToolSchemaCache.current = compiledToolSchemaCache.current, make(map[string]*jsonschema.Schema, toolSchemaCacheLimit)
+	}
+	compiledToolSchemaCache.current[strings.Clone(key)] = schema
+}
+
+func storeCompiledToolSchema(raw json.RawMessage, schema *jsonschema.Schema) {
+	if len(raw) > toolSchemaCacheMaxBytes {
+		return
+	}
+	compiledToolSchemaCache.Lock()
+	rememberCompiledToolSchemaLocked(string(raw), schema)
+	compiledToolSchemaCache.Unlock()
+}
 
 // toolContract 保存客户端显式要求的调用模式与参数约束
 type toolContract struct {
@@ -27,6 +68,30 @@ type toolContract struct {
 // prepareToolRequest 将工具选择与约束转换为共同生成请求，compile 为 true 时编译严格函数的参数 Schema 供校验函数调用参数
 func prepareToolRequest(request GenerateRequest, compile bool) (GenerateRequest, *toolContract, error) {
 	return prepareToolRequestWithReplyTool(request, compile, false)
+}
+
+// requiredToolsLine 返回要求本轮先调用 names 中某个工具的系统指令句
+func requiredToolsLine(names []string) string {
+	return "\nUse one of these tools in this response: " + strings.Join(names, ", ") + ". Use the tool before answering."
+}
+
+// systemWithFunctionNames 按写入位置把服务追加工具提示句中的函数名换成 names 改写后的名字，不改写用户系统指令中的同文内容
+func (request GenerateRequest) systemWithFunctionNames(names map[string]string) []string {
+	if request.requiredToolsLine == "" || request.requiredToolsIndex < 0 || request.requiredToolsIndex >= len(request.System) {
+		return request.System
+	}
+	entry := request.System[request.requiredToolsIndex]
+	start, end := request.requiredToolsOffset, request.requiredToolsOffset+len(request.requiredToolsLine)
+	if start < 0 || end > len(entry) || entry[start:end] != request.requiredToolsLine {
+		return request.System
+	}
+	mapped := slices.Clone(request.requiredTools)
+	for index := range request.requiredFunctions {
+		mapped[index] = mapWireFunctionName(names, mapped[index])
+	}
+	system := slices.Clone(request.System)
+	system[request.requiredToolsIndex] = entry[:start] + requiredToolsLine(mapped) + entry[end:]
+	return system
 }
 
 // prepareToolRequestWithReplyTool 将工具选择与约束转换为共同生成请求，replyTool 为 true 时单次工具调用提示不约束内部 final 工具
@@ -77,6 +142,12 @@ func prepareToolRequestWithReplyTool(request GenerateRequest, compile bool, repl
 		if !declaration.Strict && config.Mode != "validated" {
 			continue
 		}
+		if schema, ok := lookupCompiledToolSchema(declaration.Parameters); ok {
+			if compile && schema != nil {
+				contract.schemas[declaration.Name] = schema
+			}
+			continue
+		}
 		raw, err := normalizeFunctionParameters(declaration.Parameters)
 		if err != nil {
 			return request, nil, err
@@ -96,9 +167,13 @@ func prepareToolRequestWithReplyTool(request GenerateRequest, compile bool, repl
 		if err := compiler.AddResource(resource, document); err != nil {
 			return request, nil, err
 		}
-		if schema, err := compiler.Compile(resource); err == nil {
+		schema, err := compiler.Compile(resource)
+		if err == nil {
 			contract.schemas[declaration.Name] = schema
+		} else {
+			schema = nil
 		}
+		storeCompiledToolSchema(declaration.Parameters, schema)
 	}
 	for _, name := range config.AllowedFunctionNames {
 		if !contract.names[name] {
@@ -117,6 +192,7 @@ func prepareToolRequestWithReplyTool(request GenerateRequest, compile bool, repl
 		for _, declaration := range functions {
 			names = append(names, declaration.Name)
 		}
+		request.requiredFunctions = len(names)
 		if contract.serverSide {
 			names = append(names, request.Tools.Google...)
 			if request.Tools.GoogleSearch != nil && !slices.Contains(names, "google_search") {
@@ -128,7 +204,14 @@ func prepareToolRequestWithReplyTool(request GenerateRequest, compile bool, repl
 				}
 			}
 		}
-		request.System = appendSystem(request.System, "\nUse one of these tools in this response: "+strings.Join(names, ", ")+". Use the tool before answering.")
+		request.requiredTools, request.requiredToolsLine = names, requiredToolsLine(names)
+		if len(request.System) == 0 {
+			request.requiredToolsIndex, request.requiredToolsOffset = 0, 0
+		} else {
+			request.requiredToolsIndex = len(request.System) - 1
+			request.requiredToolsOffset = len(request.System[request.requiredToolsIndex])
+		}
+		request.System = appendSystem(request.System, request.requiredToolsLine)
 	}
 	if contract.parallel != nil {
 		if replyTool {

@@ -152,6 +152,15 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 			}, nil
 		}
 	}
+	if p.isConfiguredModelGroup(model) && !p.isModelExcluded(model) {
+		return pluginapi.ModelRouteResponse{
+			Handled:     true,
+			TargetKind:  targetKind,
+			Target:      target,
+			TargetModel: model,
+			Reason:      "routed AI Studio model group to aistudio2api",
+		}, nil
+	}
 
 	// When CLIProxyAPI's GlobalModelRegistry has already resolved candidate providers
 	// for an unprefixed model (via ModelsForAuth after applying excluded_models and
@@ -192,6 +201,9 @@ func (p *Plugin) isKnownModel(modelID string) bool {
 	clean = strings.TrimPrefix(clean, "models/")
 	if clean == "" {
 		return false
+	}
+	if p.isConfiguredModelGroup(clean) {
+		return true
 	}
 	p.mu.RLock()
 	mappings := p.modelMappings
@@ -276,7 +288,8 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 	}
 
 	mappings := p.cachedModelMappings()
-	if len(mappings) > 0 {
+	groups := p.cachedModelGroups()
+	if len(mappings) > 0 || len(groups) > 0 {
 		byID := make(map[string]pluginapi.ModelInfo, len(out))
 		for _, item := range out {
 			byID[strings.ToLower(item.ID)] = item
@@ -297,6 +310,37 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 				addModel(convertAIStudioModel(aistudio.Model{
 					ID:   "models/" + alias,
 					Name: alias,
+				}))
+			}
+		}
+		for _, g := range groups {
+			name := strings.TrimSpace(g.Name)
+			if name == "" || len(g.Models) == 0 {
+				continue
+			}
+			if _, exists := seen[strings.ToLower(name)]; exists {
+				continue
+			}
+			var base pluginapi.ModelInfo
+			found := false
+			for _, member := range g.Models {
+				target := strings.TrimPrefix(strings.TrimSpace(member), "models/")
+				if info, ok := byID[strings.ToLower(target)]; ok {
+					base = info
+					found = true
+					break
+				}
+			}
+			if found {
+				groupInfo := base
+				groupInfo.ID = name
+				groupInfo.Name = "models/" + name
+				groupInfo.DisplayName = name + " (" + strings.Join(g.Models, " | ") + ")"
+				addModel(groupInfo)
+			} else {
+				addModel(convertAIStudioModel(aistudio.Model{
+					ID:   "models/" + name,
+					Name: name,
 				}))
 			}
 		}
@@ -562,6 +606,25 @@ func (p *Plugin) resolveConfiguredModelMapping(modelID string) string {
 		}
 	}
 	return ""
+}
+
+func (p *Plugin) isConfiguredModelGroup(modelID string) bool {
+	clean := strings.TrimPrefix(strings.TrimSpace(StripModelPrefix(modelID, p.Config().ModelPrefix)), "models/")
+	if clean == "" {
+		return false
+	}
+	if strings.HasSuffix(strings.ToLower(clean), "[1m]") {
+		clean = strings.TrimSpace(clean[:len(clean)-4])
+	}
+	if open := strings.LastIndex(clean, "("); open > 0 && strings.HasSuffix(clean, ")") {
+		clean = strings.TrimSpace(clean[:open])
+	}
+	for _, group := range p.cachedModelGroups() {
+		if strings.EqualFold(strings.TrimSpace(group.Name), clean) && len(group.Models) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Plugin) setAccountExcludedModels(accountID string, patterns []string) {

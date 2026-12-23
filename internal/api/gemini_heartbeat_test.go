@@ -17,7 +17,9 @@ func TestGeminiSSEHeartbeatPreservesFrameBoundaries(t *testing.T) {
 			t.Fatalf("beats=%d: openGeminiStream failed: %v", beats, err)
 		}
 		for range beats {
-			stream.keepalive.beat()
+			stream.keepalive.mu.Lock()
+			stream.keepalive.beatLocked()
+			stream.keepalive.mu.Unlock()
 		}
 		if err := stream.write(map[string]any{
 			"candidates": []map[string]any{{

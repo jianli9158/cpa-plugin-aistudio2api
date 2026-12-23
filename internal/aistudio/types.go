@@ -464,6 +464,8 @@ type GenerateRequest struct {
 	UserMessageRewrite string `json:"-"`
 	// ThinkingGuard 表示引导思考阶段保持简洁抽象不复述敏感词并将思考上限收敛到低档，以减轻思考阶段触发上游过滤截断
 	ThinkingGuard bool `json:"-"`
+	// continuationStep 是自动续写每轮的输出 token 数，0 表示按官网每轮 32768
+	continuationStep int64
 	// continuationRound 为自动续写的轮次，首轮为 0
 	continuationRound int
 	// MaxRegenerations 覆盖本次请求异常结束、流中断或流尾 5xx 时的重新生成次数上限，nil 时使用默认上限
@@ -480,6 +482,13 @@ type GenerateRequest struct {
 	turnChain turnChain
 	// assistantSystemResolved 表示已用追加内部约束前的原始 System 完成 -build 首轮系统提示续接判定
 	assistantSystemResolved bool
+	// requiredTools 是 tool choice 要求本轮调用的工具名，前 requiredFunctions 个为函数原名
+	// requiredToolsLine、requiredToolsIndex 与 requiredToolsOffset 记录写入 System 的位置，供通道按位置替换函数名
+	requiredTools       []string
+	requiredFunctions   int
+	requiredToolsLine   string
+	requiredToolsIndex  int
+	requiredToolsOffset int
 }
 
 // TokenCountRequest 表示计数请求
@@ -745,10 +754,14 @@ type Event struct {
 	// FrameUsage 是事件所在上游帧给出的累计用量
 	FrameUsage *Usage `json:"frame_usage,omitempty"`
 	// FinishFrame 表示事件来自带结束原因的上游帧
-	FinishFrame bool  `json:"finish_frame,omitempty"`
+	FinishFrame bool `json:"finish_frame,omitempty"`
+	// MediaStep 是 Interactions 媒体事件所在的生成步骤序号（从 1 起算），0 表示来源无步骤边界
+	MediaStep int64 `json:"-"`
 	Err         error `json:"-"`
 	// TrailingError 是上游在函数调用之后结束生成的错误，结束事件仍按正常完成输出给客户端
 	TrailingError error `json:"-"`
+	// OutputStepLimited 表示自动续写经多轮后仍以 max_tokens 结束
+	OutputStepLimited bool `json:"-"`
 }
 
 // SafetyRating 是候选或输入在一个安全类别上的评级，取值为 Gemini API 枚举名

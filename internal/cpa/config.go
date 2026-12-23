@@ -13,7 +13,7 @@ import (
 
 const (
 	PluginID      = "aistudio2api"
-	PluginVersion = "1.3.0"
+	PluginVersion = "1.3.1"
 	ProviderID    = "aistudio2api"
 )
 
@@ -34,15 +34,20 @@ type PluginConfig struct {
 	MaxAccountSwitches     *int          `json:"max_account_switches" yaml:"max_account_switches"`
 	AccountSwitchInterval  string        `json:"account_switch_interval" yaml:"account_switch_interval"`
 	MaxQuotaSwitches       string        `json:"max_quota_switches" yaml:"max_quota_switches"`
+	MaxHighDemandSwitches  string        `json:"max_high_demand_switches" yaml:"max_high_demand_switches"`
 	MaxRegenerations       *int          `json:"max_regenerations" yaml:"max_regenerations"`
 	ModelAccounts          string        `json:"model_accounts" yaml:"model_accounts"`
 	ModelAliases           string        `json:"model_aliases" yaml:"model_aliases"`
 	ModelMapping           string        `json:"model_mapping,omitempty" yaml:"model_mapping,omitempty"`
+	ModelGroups            string        `json:"model_groups" yaml:"model_groups"`
 	BuildNativeNonstream   *bool         `json:"build_native_nonstream" yaml:"build_native_nonstream"`
 	NonstreamKeepalive     *bool         `json:"nonstream_keepalive" yaml:"nonstream_keepalive"`
 	FakeStream             *bool         `json:"fake_stream" yaml:"fake_stream"`
 	StripThoughtSignatures *bool         `json:"strip_thought_signatures" yaml:"strip_thought_signatures"`
 	YouTubeLinks           *bool         `json:"youtube_links" yaml:"youtube_links"`
+	FileSharing            *bool         `json:"file_sharing" yaml:"file_sharing"`
+	FileSharingUploads     *bool         `json:"file_sharing_uploads" yaml:"file_sharing_uploads"`
+	FileSharingVideos      *bool         `json:"file_sharing_videos" yaml:"file_sharing_videos"`
 	FirstEventHedge        string        `json:"first_event_hedge" yaml:"first_event_hedge"`
 	FirstEventHedgeModels  string        `json:"first_event_hedge_models" yaml:"first_event_hedge_models"`
 	FirstEventTimeout      string        `json:"first_event_timeout" yaml:"first_event_timeout"`
@@ -57,6 +62,7 @@ type PluginConfig struct {
 	BuildChatAccounts       string        `json:"build_chat_accounts" yaml:"build_chat_accounts"`
 	ContinuationRewrite    *bool         `json:"continuation_rewrite" yaml:"continuation_rewrite"`
 	ContinuationPrompt     string        `json:"continuation_prompt" yaml:"continuation_prompt"`
+	OutputContinuationStep *int          `json:"output_continuation_step" yaml:"output_continuation_step"`
 	ReplyTool              *bool         `json:"reply_tool" yaml:"reply_tool"`
 	UserMessageRewrite     string        `json:"user_message_rewrite" yaml:"user_message_rewrite"`
 	ThinkingGuard          *bool         `json:"thinking_guard" yaml:"thinking_guard"`
@@ -133,6 +139,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 			if pcfg.MaxQuotaSwitches == "" {
 				pcfg.MaxQuotaSwitches = opt.MaxQuotaSwitches
 			}
+			if pcfg.MaxHighDemandSwitches == "" {
+				pcfg.MaxHighDemandSwitches = opt.MaxHighDemandSwitches
+			}
 			if pcfg.MaxRegenerations == nil {
 				pcfg.MaxRegenerations = opt.MaxRegenerations
 			}
@@ -144,6 +153,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 			}
 			if pcfg.ModelMapping == "" {
 				pcfg.ModelMapping = opt.ModelMapping
+			}
+			if pcfg.ModelGroups == "" {
+				pcfg.ModelGroups = opt.ModelGroups
 			}
 			if pcfg.BuildNativeNonstream == nil {
 				pcfg.BuildNativeNonstream = opt.BuildNativeNonstream
@@ -159,6 +171,15 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 			}
 			if pcfg.YouTubeLinks == nil {
 				pcfg.YouTubeLinks = opt.YouTubeLinks
+			}
+			if pcfg.FileSharing == nil {
+				pcfg.FileSharing = opt.FileSharing
+			}
+			if pcfg.FileSharingUploads == nil {
+				pcfg.FileSharingUploads = opt.FileSharingUploads
+			}
+			if pcfg.FileSharingVideos == nil {
+				pcfg.FileSharingVideos = opt.FileSharingVideos
 			}
 			if pcfg.FirstEventHedge == "" {
 				pcfg.FirstEventHedge = opt.FirstEventHedge
@@ -201,6 +222,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 			}
 			if pcfg.ContinuationPrompt == "" {
 				pcfg.ContinuationPrompt = opt.ContinuationPrompt
+			}
+			if pcfg.OutputContinuationStep == nil {
+				pcfg.OutputContinuationStep = opt.OutputContinuationStep
 			}
 			if pcfg.ReplyTool == nil {
 				pcfg.ReplyTool = opt.ReplyTool
@@ -339,6 +363,16 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 	if _, _, err := config.ParseMaxQuotaSwitches(maxQuotaSwitches); err == nil {
 		cfg.MaxQuotaSwitches = maxQuotaSwitches
 	}
+	maxHighDemandSwitches := strings.ToLower(strings.TrimSpace(pcfg.MaxHighDemandSwitches))
+	if maxHighDemandSwitches == "" {
+		maxHighDemandSwitches = strings.ToLower(strings.TrimSpace(os.Getenv("MAX_HIGH_DEMAND_SWITCHES")))
+	}
+	if maxHighDemandSwitches == "" {
+		maxHighDemandSwitches = config.MaxHighDemandSwitchesShared
+	}
+	if _, _, err := config.ParseMaxHighDemandSwitches(maxHighDemandSwitches); err == nil {
+		cfg.MaxHighDemandSwitches = maxHighDemandSwitches
+	}
 	if pcfg.MaxRegenerations != nil && *pcfg.MaxRegenerations >= 0 {
 		cfg.MaxRegenerations = *pcfg.MaxRegenerations
 	}
@@ -348,17 +382,24 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 		aliasesRaw = strings.TrimSpace(pcfg.ModelMapping)
 	}
 	cfg.ModelMapping = normalizeModelAliasesString(aliasesRaw)
+	modelGroupsRaw := strings.TrimSpace(pcfg.ModelGroups)
+	if modelGroupsRaw == "" {
+		modelGroupsRaw = strings.TrimSpace(os.Getenv("MODEL_GROUPS"))
+	}
+	if _, err := config.ParseModelGroups(modelGroupsRaw); err == nil {
+		cfg.ModelGroups = modelGroupsRaw
+	}
 	cfg.BuildNativeNonstream = boolOrDefault(pcfg.BuildNativeNonstream, true)
 	cfg.NonstreamKeepalive = boolOrDefault(pcfg.NonstreamKeepalive, false)
 	cfg.FakeStream = boolOrDefault(pcfg.FakeStream, false)
 	cfg.StripThoughtSignatures = boolOrDefault(pcfg.StripThoughtSignatures, false)
 	cfg.YouTubeLinks = boolOrDefault(pcfg.YouTubeLinks, true)
+	cfg.FileSharing = boolOrDefault(pcfg.FileSharing, false)
+	cfg.FileSharingUploads = boolOrDefault(pcfg.FileSharingUploads, true)
+	cfg.FileSharingVideos = boolOrDefault(pcfg.FileSharingVideos, true)
 	hedgeModels := strings.TrimSpace(pcfg.FirstEventHedgeModels)
 	if hedgeModels == "" {
 		hedgeModels = strings.TrimSpace(os.Getenv("FIRST_EVENT_HEDGE_MODELS"))
-	}
-	if hedgeModels == "" {
-		hedgeModels = config.DefaultFirstEventHedgeModels
 	}
 	cfg.FirstEventHedge = hedge
 	cfg.FirstEventHedgeModels = hedgeModels
@@ -414,6 +455,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 	cfg.ContinuationRewrite = boolOrDefault(pcfg.ContinuationRewrite, true)
 	if strings.TrimSpace(pcfg.ContinuationPrompt) != "" {
 		cfg.ContinuationPrompt = strings.TrimSpace(pcfg.ContinuationPrompt)
+	}
+	if pcfg.OutputContinuationStep != nil && *pcfg.OutputContinuationStep >= 1 && *pcfg.OutputContinuationStep <= config.MaxOutputContinuationStep {
+		cfg.OutputContinuationStep = *pcfg.OutputContinuationStep
 	}
 	cfg.ReplyTool = boolOrDefault(pcfg.ReplyTool, false)
 	userMessageRewrite := strings.ToLower(strings.TrimSpace(pcfg.UserMessageRewrite))

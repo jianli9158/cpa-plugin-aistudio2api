@@ -57,6 +57,7 @@ var configFields = []configField{
 	},
 	textField("ACCOUNT_SWITCH_INTERVAL", func(c *Config) *string { return &c.AccountSwitchInterval }, lowerTrim),
 	textField("MAX_QUOTA_SWITCHES", func(c *Config) *string { return &c.MaxQuotaSwitches }, lowerTrim),
+	textField("MAX_HIGH_DEMAND_SWITCHES", func(c *Config) *string { return &c.MaxHighDemandSwitches }, lowerTrim),
 	{
 		key: "MAX_REGENERATIONS",
 		set: setMaxRegenerations,
@@ -68,6 +69,7 @@ var configFields = []configField{
 		get: func(c Config) string { return strings.Join(c.UpstreamChannels, ",") },
 	},
 	textField("MODEL_MAPPING", func(c *Config) *string { return &c.ModelMapping }, strings.TrimSpace),
+	textField("MODEL_GROUPS", func(c *Config) *string { return &c.ModelGroups }, strings.TrimSpace),
 	textField("MODEL_CHANNELS", func(c *Config) *string { return &c.ModelChannels }, strings.TrimSpace),
 	textField("MODEL_ACCOUNTS", func(c *Config) *string { return &c.ModelAccounts }, strings.TrimSpace),
 	textField("HIDE_MODELS", func(c *Config) *string { return &c.HideModels }, strings.TrimSpace),
@@ -76,6 +78,8 @@ var configFields = []configField{
 	textField("WAA_BACKEND", func(c *Config) *string { return &c.WAABackend }, lowerTrim),
 	boolField("CAMOUFOX_HEADED", func(c *Config) *bool { return &c.CamoufoxHeaded }),
 	textField("CAMOUFOX_BROWSER_MODE", func(c *Config) *string { return &c.CamoufoxBrowserMode }, lowerTrim),
+	textField("CAMOUFOX_PATH", func(c *Config) *string { return &c.CamoufoxPath }, strings.TrimSpace),
+	textField("CAMOUFOX_VERSION", func(c *Config) *string { return &c.CamoufoxVersion }, strings.TrimSpace),
 	textField("MEDIA_OUTPUT", func(c *Config) *string { return &c.MediaOutput }, lowerTrim),
 	textField("MEDIA_BASE_URL", func(c *Config) *string { return &c.MediaBaseURL }, strings.TrimSpace),
 	boolField("AUTO_START", func(c *Config) *bool { return &c.AutoStart }),
@@ -92,6 +96,9 @@ var configFields = []configField{
 	boolField("NONSTREAM_KEEPALIVE", func(c *Config) *bool { return &c.NonstreamKeepalive }),
 	boolField("FAKE_STREAM", func(c *Config) *bool { return &c.FakeStream }),
 	boolField("YOUTUBE_LINKS", func(c *Config) *bool { return &c.YouTubeLinks }),
+	boolField("FILE_SHARING", func(c *Config) *bool { return &c.FileSharing }),
+	boolField("FILE_SHARING_UPLOADS", func(c *Config) *bool { return &c.FileSharingUploads }),
+	boolField("FILE_SHARING_VIDEOS", func(c *Config) *bool { return &c.FileSharingVideos }),
 	boolField("STRIP_THOUGHT_SIGNATURES", func(c *Config) *bool { return &c.StripThoughtSignatures }),
 	boolField("SEARCH_MODEL_ALIASES", func(c *Config) *bool { return &c.SearchModelAliases }),
 	boolField("DISCOVER_HIDDEN_MODELS", func(c *Config) *bool { return &c.DiscoverHiddenModels }),
@@ -101,6 +108,7 @@ var configFields = []configField{
 	textField("FIRST_EVENT_TIMEOUT", func(c *Config) *string { return &c.FirstEventTimeout }, lowerTrim),
 	boolField("CONTINUATION_REWRITE", func(c *Config) *bool { return &c.ContinuationRewrite }),
 	textField("CONTINUATION_PROMPT", func(c *Config) *string { return &c.ContinuationPrompt }, strings.TrimSpace),
+	intField("OUTPUT_CONTINUATION_STEP", func(c *Config) *int { return &c.OutputContinuationStep }),
 	boolField("REPLY_TOOL", func(c *Config) *bool { return &c.ReplyTool }),
 	textField("USER_MESSAGE_REWRITE", func(c *Config) *string { return &c.UserMessageRewrite }, lowerTrim),
 	boolField("ENABLE_ASSISTANT_MODELS", func(c *Config) *bool { return &c.EnableAssistantModels }),
@@ -156,13 +164,17 @@ const MaxQuotaSwitchesOff = "off"
 // DefaultMaxRegenerations 是 MAX_REGENERATIONS 的默认值
 const DefaultMaxRegenerations = 3
 
-const DefaultFirstEventHedgeModels = "gemini-4-argon"
+// MaxHighDemandSwitchesShared 表示上游 503 后的换号与其他失败共用 MAX_ACCOUNT_SWITCHES
+const MaxHighDemandSwitchesShared = "shared"
 
 // MediaOutputInline 表示 Chat 与 Messages 正文以 data URI 内联生成的媒体
 const MediaOutputInline = "inline"
 
 // MediaOutputURL 表示生成的媒体保存到本地，Chat 与 Messages 正文以 URL 引用
 const MediaOutputURL = "url"
+
+// MaxOutputContinuationStep 是长输出每轮上限可设的最大值，等于自动续写模型的输出总上限
+const MaxOutputContinuationStep = 1048576
 
 // UserMessageRewriteOff 表示不改写用户消息文字
 const UserMessageRewriteOff = "off"
@@ -208,6 +220,7 @@ type Config struct {
 	FirstEventTimeout      string
 	ContinuationRewrite    bool
 	ContinuationPrompt     string
+	OutputContinuationStep int
 	ReplyTool              bool
 	UserMessageRewrite     string
 	ThinkingGuard          bool
@@ -229,18 +242,29 @@ type Config struct {
 	MaxAccountSwitches     int
 	AccountSwitchInterval  string
 	MaxQuotaSwitches       string
-	MaxRegenerations       int
-	UpstreamChannels       []string
-	ModelMapping           string
-	ModelChannels          string
-	ModelAccounts          string
-	WAABackend             string
-	CamoufoxHeaded         bool
-	CamoufoxBrowserMode    string
-	MediaOutput            string
-	MediaBaseURL           string
-	AllowedMCPHosts        string
-	AllowedWebhookHosts    string
+	MaxRegenerations int
+	// MaxHighDemandSwitches 是上游返回 503 后的换号次数上限，shared 时与其他失败共用 MAX_ACCOUNT_SWITCHES
+	MaxHighDemandSwitches string
+	// FileSharing 表示允许把上传的文件与生成的视频设为知道链接的任何人可查看
+	FileSharing bool
+	// FileSharingUploads 表示允许分享时，没有指定 share 的上传也分享
+	FileSharingUploads bool
+	// FileSharingVideos 表示允许分享时，没有指定 share 的视频任务也分享结果视频
+	FileSharingVideos   bool
+	UpstreamChannels    []string
+	ModelMapping        string
+	ModelGroups         string
+	ModelChannels       string
+	ModelAccounts       string
+	WAABackend          string
+	CamoufoxHeaded      bool
+	CamoufoxBrowserMode string
+	CamoufoxPath        string
+	CamoufoxVersion     string
+	MediaOutput         string
+	MediaBaseURL        string
+	AllowedMCPHosts     string
+	AllowedWebhookHosts string
 	// Invalid 是加载时取值无效、改用默认值的配置项
 	Invalid []InvalidValue
 	// Environment 是取自进程环境变量、覆盖 .env 的配置键
@@ -281,10 +305,10 @@ func Default() Config {
 		NonstreamKeepalive:     true,
 		SearchModelAliases:     true,
 		FirstEventHedge:        FirstEventHedgeOff,
-		FirstEventHedgeModels:  DefaultFirstEventHedgeModels,
 		FirstEventTimeout:      FirstEventTimeoutOff,
 		ContinuationRewrite:    true,
 		ContinuationPrompt:     DefaultContinuationPrompt,
+		OutputContinuationStep: 32768,
 		UserMessageRewrite:     UserMessageRewriteOff,
 		AuthStates:             defaultAuthStates,
 		ListenAddr:             defaultListenAddr,
@@ -300,6 +324,9 @@ func Default() Config {
 		AccountSwitchInterval:  AccountSwitchIntervalOff,
 		MaxQuotaSwitches:       MaxQuotaSwitchesOff,
 		MaxRegenerations:       DefaultMaxRegenerations,
+		MaxHighDemandSwitches:  MaxHighDemandSwitchesShared,
+		FileSharingUploads:     true,
+		FileSharingVideos:      true,
 		UpstreamChannels:       []string{"playground"},
 		WAABackend:             WAABackendSpiderMonkey,
 		CamoufoxBrowserMode:    CamoufoxBrowserModeIsolated,
@@ -510,9 +537,17 @@ var configChecks = []configCheck{
 		}
 		return nil
 	}},
+	{[]string{"MAX_HIGH_DEMAND_SWITCHES"}, func(c Config) error {
+		_, _, err := ParseMaxHighDemandSwitches(c.MaxHighDemandSwitches)
+		return err
+	}},
 	{[]string{"UPSTREAM_CHANNELS"}, func(c Config) error { return validateUpstreamChannels(c.UpstreamChannels) }},
 	{[]string{"MODEL_MAPPING"}, func(c Config) error {
 		_, err := ParseModelMapping(c.ModelMapping)
+		return err
+	}},
+	{[]string{"MODEL_GROUPS"}, func(c Config) error {
+		_, err := ParseModelGroups(c.ModelGroups)
 		return err
 	}},
 	{[]string{"MODEL_CHANNELS"}, func(c Config) error {
@@ -550,6 +585,12 @@ var configChecks = []configCheck{
 	{[]string{"MEDIA_OUTPUT"}, func(c Config) error {
 		if c.MediaOutput != MediaOutputInline && c.MediaOutput != MediaOutputURL {
 			return fmt.Errorf("MEDIA_OUTPUT 必须是 inline 或 url")
+		}
+		return nil
+	}},
+	{[]string{"OUTPUT_CONTINUATION_STEP"}, func(c Config) error {
+		if c.OutputContinuationStep < 1 || c.OutputContinuationStep > MaxOutputContinuationStep {
+			return fmt.Errorf("OUTPUT_CONTINUATION_STEP 必须是 1 到 %d 的整数", MaxOutputContinuationStep)
 		}
 		return nil
 	}},
@@ -775,6 +816,18 @@ func ParseMaxQuotaSwitches(value string) (int, bool, error) {
 	return limit, true, nil
 }
 
+// ParseMaxHighDemandSwitches 解析 MAX_HIGH_DEMAND_SWITCHES，返回上游 503 后的换号次数上限与是否单独计数，shared 时与其他失败共用
+func ParseMaxHighDemandSwitches(value string) (int, bool, error) {
+	if value == MaxHighDemandSwitchesShared {
+		return 0, false, nil
+	}
+	limit, err := strconv.Atoi(value)
+	if err != nil || limit < 0 {
+		return 0, false, fmt.Errorf("MAX_HIGH_DEMAND_SWITCHES 必须是 shared、0 或正整数")
+	}
+	return limit, true, nil
+}
+
 // ModelList 解析逗号分隔的模型 ID 列表
 func ModelList(value string) []string {
 	var models []string
@@ -898,6 +951,43 @@ func ParseModelMapping(value string) ([]ModelAlias, error) {
 		mapping = append(mapping, ModelAlias{Alias: alias, Model: strings.TrimPrefix(model, "models/")})
 	}
 	return mapping, nil
+}
+
+// ModelGroup 表示按顺序回退的一组模型
+type ModelGroup struct {
+	Name   string
+	Models []string
+}
+
+// ParseModelGroups 解析逗号分隔的 组名:模型1|模型2，以最后一个冒号分隔，组内模型去掉 models/ 前缀并按首次出现顺序去重
+func ParseModelGroups(value string) ([]ModelGroup, error) {
+	var groups []ModelGroup
+	seen := make(map[string]struct{})
+	for item := range strings.SplitSeq(value, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		index := strings.LastIndexByte(item, ':')
+		name := strings.TrimSpace(item[:max(index, 0)])
+		rawModels := item[index+1:]
+		var models []string
+		for model := range strings.SplitSeq(rawModels, "|") {
+			model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
+			if model != "" && !slices.Contains(models, model) {
+				models = append(models, model)
+			}
+		}
+		if index < 0 || name == "" || len(models) == 0 {
+			return nil, fmt.Errorf("MODEL_GROUPS 的每一项写成 组名:模型1|模型2，%q 不符合", item)
+		}
+		if _, exists := seen[name]; exists {
+			return nil, fmt.Errorf("MODEL_GROUPS 中组名 %s 重复", name)
+		}
+		seen[name] = struct{}{}
+		groups = append(groups, ModelGroup{Name: name, Models: models})
+	}
+	return groups, nil
 }
 
 // ParseModelChannels 解析逗号分隔的 模型 ID:通道，返回每个模型限定使用的通道

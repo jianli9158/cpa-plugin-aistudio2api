@@ -142,7 +142,7 @@ plugins:
 | `model_accounts` | `string` | `""` | Comma-separated model-to-account bindings in `model:account1\|account2` format (e.g. `gemini-3.1-pro-preview:a@gmail.com\|b@gmail.com`) |
 | `upstream_channels` | `[]string` | `["playground"]` | Enabled upstream channels (defaults to `["playground"]`; set to `["playground", "build"]` to also enable Build proxy channel) |
 | `first_event_hedge` | `string` | `"auto"` | First-event timeout backup request hedging policy (`auto` adapts to recent latency, or duration like `"6s"`, `off` to disable) |
-| `first_event_hedge_models` | `string` | `"gemini-4-argon"` | Target models for first-event hedging (comma-separated, `*` for all models) |
+| `first_event_hedge_models` | `string` | `""` | Target models for first-event hedging (comma-separated; when empty, automatically applies to models with `output_continuation` capability) |
 | `enable_assistant_models` | `bool` | `false` | Enable high-risk `-build` code-assistant models (disabled by default to protect accounts; test accounts only) |
 | `allowed_mcp_hosts` | `string` | `""` | Administrator-controlled allowlist of trusted MCP server hosts/origins for host-side connections (comma-separated, e.g. `mcp.example.com,*.trusted.example.com`; empty disables host-side MCP connections by default; non-public IPs and unallowlisted redirects are always blocked) |
 | `allowed_webhook_hosts` | `string` | `""` | Administrator-controlled allowlist of trusted hosts/origins for background interaction webhook delivery (comma-separated; empty disables webhook delivery by default; non-public IPs and redirects are always blocked) |
@@ -156,6 +156,12 @@ plugins:
 | `generate_content_accounts` | `string` | `""` | Comma-separated account IDs that keep using `GenerateContent` for models migrated by Google to the Interactions task API |
 | `build_chat_protocol` | `enum` | `"auto"` | Upstream protocol for `-build` code-assistant chat models: `auto` (follow account page flag), `agency` (new multi-turn tool-calling streaming protocol), or `legacy` |
 | `build_chat_accounts` | `string` | `""` | Comma-separated account IDs dedicated to `-build` chat models (empty shares all accounts with standard models) |
+| `model_groups` | `string` | `""` | Comma-separated model groups (`group:model1\|model2`; exhausts members in order on the same account before switching accounts, reporting the actual member model) |
+| `max_high_demand_switches` | `string` | `"shared"` | Account switch limit on upstream 503 high-demand errors (`shared` shares `max_account_switches`, `0` disables switching, or positive integer) |
+| `output_continuation_step` | `int` | `32768` | Per-round output token budget for automatic long-output continuation (`1`–`1048576`, default `32768`) |
+| `file_sharing` | `bool` | `false` | Allow setting Drive uploads and generated videos to "anyone with the link can view" (disabled by default) |
+| `file_sharing_uploads` | `bool` | `true` | When `file_sharing` is enabled, default to sharing uploaded files when the request omits `share` |
+| `file_sharing_videos` | `bool` | `true` | When `file_sharing` is enabled, default to sharing generated videos when the request omits `share` |
 
 ---
 

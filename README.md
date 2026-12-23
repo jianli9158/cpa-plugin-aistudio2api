@@ -142,7 +142,7 @@ plugins:
 | `model_accounts` | `string` | `""` | 逗号分隔的模型绑定账户映射（格式 `模型ID:账户1\|账户2`，如 `gemini-3.1-pro-preview:a@gmail.com\|b@gmail.com`） |
 | `upstream_channels` | `[]string` | `["playground"]` | 启用的上游通道（默认 `["playground"]`，如需开启 Build 代理通道可设为 `["playground", "build"]`） |
 | `first_event_hedge` | `string` | `"auto"` | 首包超时并发备用请求策略（`auto` 按近期首包耗时自适应，或填写秒数如 `"6s"`，`off` 关闭） |
-| `first_event_hedge_models` | `string` | `"gemini-4-argon"` | 启用首包并发备用请求的目标模型列表（逗号分隔，`*` 表示全部模型） |
+| `first_event_hedge_models` | `string` | `""` | 启用首包并发备用请求的目标模型列表（逗号分隔；留空时自动对目录具备 `output_continuation` 能力的模型启用） |
 | `enable_assistant_models` | `bool` | `false` | 是否开启高风控 `-build` 写代码助手通道（默认关闭以防账号被 Google 封禁，仅建议测试账号开启） |
 | `allowed_mcp_hosts` | `string` | `""` | 管理员允许宿主连接的受信任 MCP 服务器主机/源白名单（逗号分隔，例如 `mcp.example.com,*.trusted.example.com`；默认留空禁用宿主侧 MCP 连接，并始终禁止非公网 IP 与非白名单重定向） |
 | `allowed_webhook_hosts` | `string` | `""` | 管理员允许投递后台交互 Webhook 的受信任主机/源白名单（逗号分隔；默认留空禁用 Webhook 出站投递，并始终禁止非公网 IP 与重定向） |
@@ -156,6 +156,12 @@ plugins:
 | `generate_content_accounts` | `string` | `""` | 被 Google 迁移到任务接口（Interactions）的模型仍沿用旧 `GenerateContent` 发送方式的账户 ID（逗号分隔） |
 | `build_chat_protocol` | `enum` | `"auto"` | `-build` 代码助手对话模型的上游协议：`auto`（按账户页面标志自动选择）、`agency`（新版多轮工具流式协议）或 `legacy`（旧版协议） |
 | `build_chat_accounts` | `string` | `""` | 专用于 `-build` 对话模型的账户 ID（逗号分隔；留空时与常规模型共用全部账户） |
+| `model_groups` | `string` | `""` | 英文逗号分隔的模型组（格式 `组名:模型1\|模型2`，同一账号按顺序用完再换号，响应写实际成员模型名） |
+| `max_high_demand_switches` | `string` | `"shared"` | 上游返回 503 高负载时的换号上限（`shared` 与其他失败共用 `max_account_switches`，`0` 不换号，或正整数） |
+| `output_continuation_step` | `int` | `32768` | 长输出自动续写每轮上限 token 数（`1` ~ `1048576`，默认 `32768` 与官网一致） |
+| `file_sharing` | `bool` | `false` | 是否允许将上传到 Drive 的文件与生成的视频设为“知道链接的任何人可查看”（默认关闭） |
+| `file_sharing_uploads` | `bool` | `true` | 开启 `file_sharing` 时，未显式传 `share` 的文件上传是否默认分享 |
+| `file_sharing_videos` | `bool` | `true` | 开启 `file_sharing` 时，未显式传 `share` 的视频任务是否默认分享结果视频 |
 
 ---
 

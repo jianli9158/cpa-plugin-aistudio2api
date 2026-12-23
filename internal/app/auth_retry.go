@@ -73,8 +73,16 @@ type authRuntimeRefresher struct {
 	unboundMu        sync.Mutex
 	unboundSchedules map[string]*unboundRotationState
 	hotGlobalProxy   atomic.Pointer[string]
-	camoufoxHeaded   bool
+	camoufoxHeaded   atomic.Bool
 	requests         *requestRegistry
+}
+
+// SetCamoufoxHeaded 替换认证续签经浏览器恢复时使用的有头模式设置
+func (refresher *authRuntimeRefresher) SetCamoufoxHeaded(headed bool) {
+	if refresher == nil {
+		return
+	}
+	refresher.camoufoxHeaded.Store(headed)
 }
 
 // SetGlobalProxy 替换认证续签使用的默认出口代理
@@ -192,6 +200,10 @@ func (transport *authRetryTransport) DeleteDrive(
 	fileID string,
 ) error {
 	return transport.transport.(aistudio.DriveTransport).DeleteDrive(ctx, accountID, token, fileID)
+}
+
+func (transport *authRetryTransport) ShareDrive(ctx context.Context, accountID string, token string, fileID string) error {
+	return transport.transport.(aistudio.DriveSharer).ShareDrive(ctx, accountID, token, fileID)
 }
 
 func (transport *authRetryTransport) DriveFileExists(ctx context.Context, accountID string, token string, fileID string) (bool, error) {
@@ -487,6 +499,16 @@ func (transport *authRetryProtectedTransport) DoProtectedTitle(
 	})
 }
 
+func (transport *authRetryProtectedTransport) DoProtectedTerms(
+	ctx context.Context,
+	binding string,
+	rpc aistudio.RPCRequest,
+) (*aistudio.RPCResponse, error) {
+	return transport.refresher.do(ctx, rpc.Method, func() (*aistudio.RPCResponse, error) {
+		return transport.transport.(aistudio.TermsProtectedTransport).DoProtectedTerms(ctx, binding, rpc)
+	})
+}
+
 func (transport *authRetryProtectedTransport) DoProtectedApplet(
 	ctx context.Context,
 	request aistudio.AppletProtectedRequest,
@@ -565,7 +587,7 @@ func (refresher *authRuntimeRefresher) Refresh(ctx context.Context, generation u
 				Locale:           account.Config.Locale,
 				Timezone:         account.Config.Timezone,
 				Proxy:            proxy,
-				Headless:         !refresher.camoufoxHeaded,
+				Headless:         !refresher.camoufoxHeaded.Load(),
 				AuthUser:         account.Config.AuthUser,
 			}
 			boot, bootErr := refresher.bootstrapLSID(ctx, *state, bootOptions)

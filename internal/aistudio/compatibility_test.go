@@ -83,10 +83,10 @@ func TestFunctionCallThoughtSignature(t *testing.T) {
 		{name: "present", signature: "real-signature", want: "real-signature"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			wire, err := encodePart(Part{FunctionCall: &FunctionCall{
+			wire, err := encodePartWithNames(Part{FunctionCall: &FunctionCall{
 				ID: "call_123", Name: "fixture", Arguments: json.RawMessage(`{"value":"ok"}`),
 				ThoughtSignature: test.signature,
-			}})
+			}}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

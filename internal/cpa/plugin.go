@@ -27,6 +27,7 @@ type Plugin struct {
 	pluginCfg       PluginConfig
 	appCfg          config.Config
 	modelMappings   []config.ModelAlias
+	modelGroups     []config.ModelGroup
 	runtime         *app.PluginRuntime
 	hostCall        HostCallFunc
 	loginStateMu    sync.Mutex
@@ -130,6 +131,7 @@ func (p *Plugin) Runtime() (*app.PluginRuntime, error) {
 	p.pluginCfg = pcfg
 	p.appCfg = cfg
 	p.modelMappings, _ = config.ParseModelMapping(cfg.ModelMapping)
+	p.modelGroups, _ = config.ParseModelGroups(cfg.ModelGroups)
 	rt, err = app.NewPluginRuntime(p.ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -164,6 +166,12 @@ func (p *Plugin) cachedModelMappings() []config.ModelAlias {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.modelMappings
+}
+
+func (p *Plugin) cachedModelGroups() []config.ModelGroup {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.modelGroups
 }
 
 type rpcLifecycleRequest struct {
@@ -359,6 +367,12 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Description: "英文逗号分隔的模型别名映射（例如 my-pro:gemini-3.1-pro-preview,my-flash:gemini-3.8-flash）",
 				},
 				{
+					Name:        "model_groups",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "",
+					Description: "英文逗号分隔的模型组（格式 组名:模型1|模型2，同一账号按顺序用完再换号，例如 smart:gemini-3.1-pro-preview|gemini-3.8-flash）",
+				},
+				{
 					Name:        "account_order",
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "",
@@ -418,6 +432,24 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "off",
 					Description: "同一请求因额度耗尽触发换号的最大次数上限（off 表示不限制，0 表示不换号，或填写正整数）",
+				},
+				{
+					Name:        "max_high_demand_switches",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "shared",
+					Description: "上游返回 503 高负载时的换号上限（shared 与其他失败共用 max_account_switches，0 表示不换号，或填写正整数）",
+				},
+				{
+					Name:        "output_continuation_step",
+					Type:        pluginapi.ConfigFieldTypeInteger,
+					Default:     32768,
+					Description: "长输出自动续写每轮上限的 token 数（1 ~ 1048576，默认 32768 与官网一致）",
+				},
+				{
+					Name:        "file_sharing",
+					Type:        pluginapi.ConfigFieldTypeBoolean,
+					Default:     false,
+					Description: "是否允许将上传到 Drive 的文件与生成的视频设为知道链接的任何人可查看（默认关闭）",
 				},
 				{
 					Name:        "hide_models",
@@ -494,6 +526,7 @@ func (p *Plugin) applyConfig(configYAML []byte, isReload bool) error {
 	p.pluginCfg = pcfg
 	p.appCfg = cfg
 	p.modelMappings, _ = config.ParseModelMapping(cfg.ModelMapping)
+	p.modelGroups, _ = config.ParseModelGroups(cfg.ModelGroups)
 	p.lastRegisterNs.Store(time.Now().UnixNano())
 	p.serviceStopped.Store(false)
 	rt := p.runtime
@@ -539,6 +572,7 @@ func (p *Plugin) handleShutdown() (any, error) {
 	syncAuth := boolOrDefault(p.pluginCfg.SyncAuthFiles, true)
 	p.runtime = nil
 	p.modelMappings = nil
+	p.modelGroups = nil
 	cancel := p.cancel
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.mu.Unlock()
