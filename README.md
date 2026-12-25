@@ -24,13 +24,14 @@
 ---
 ## 核心特性
 
-- **进程内 SpiderMonkey BotGuard WAA 引擎**：直接将 Firefox 158 SpiderMonkey C++ 引擎静态链接进动态库（`.dylib` / `.so` / `.dll`），在 CLIProxyAPI 进程内毫秒级完成 Google BotGuard WAA 字节码解释与签名生成，无需安装 Python、Node.js、Playwright 或无头浏览器。
+- **进程内 SpiderMonkey BotGuard WAA 引擎**：直接将 Firefox 159 SpiderMonkey C++ 引擎静态链接进动态库（`.dylib` / `.so` / `.dll`），在 CLIProxyAPI 进程内毫秒级完成 Google BotGuard WAA 字节码解释与签名生成，推理期无需任何外部浏览器。
+- **本机 Camoufox 指纹隔离登录（零下载 + 自动回退 Chrome）**：登录/重登账户时自动只读识别本机已安装的 Camoufox（支持独立版 AIStudio2API 桌面端目录、系统应用目录、Python/Playwright 缓存、`PATH` 与自定义 `camoufox_path`），为每个账户生成独立的 `camoufox-fingerprint.json`（UA / WebGL / 字体 / 语音 / 时区 / 临时 Profile）并与 SpiderMonkey 运行时共享；本机未安装 Camoufox 或启动失败时自动回退本机 Chrome 独立窗口，严格遵循插件商店规范绝不自动下载外部二进制。
 - **Playground + Build 通道完整支持**：
   - **Playground 通道**（`MakerSuiteService/GenerateContent`）：支持 `gemini-3.8-flash`、`gemini-4-argon`、`gemini-2.5-pro`、`gemini-2.5-flash`、Imagen、Veo、TTS、Decision 等全部模型及思考等级后缀（`-minimal` / `-low` / `-medium` / `-high` / `-xhigh` / `-max`）。
   - **Build 代理通道**：支持 Build 代理通道与隐藏模型发现；高风控 `-build` 代码助手模型默认受保护禁用，需设置 `enable_assistant_models: true` 才会开放目录与路由。
 - **四协议原生输入输出**：同时支持 `chat-completions`（OpenAI Chat）、`responses`（OpenAI Responses）、`anthropic`（Claude Messages）与 `gemini`（Google Gemini Native）请求/流式响应。
 - **全套 CLIProxyAPI 插件能力接入（9 大能力）**：
-  1. `auth_provider`：支持在 ECPA / CPA 控制台直接点击 **「开始登录」** 一键拉起本机独立 Chrome 窗口完成 OAuth 登录与自动轮询（`auth.login_start` / `auth.login_poll`），并 1 对 1 自动同步至 `~/.cli-proxy-api/aistudio2api-<email>.json`。
+  1. `auth_provider`：支持在 ECPA / CPA 控制台直接点击 **「开始登录」** 一键拉起本机隔离浏览器（优先 Camoufox 指纹隔离，未检测到时自动回退 Chrome）完成登录、Drive 授权与自动轮询（`auth.login_start` / `auth.login_poll`），并 1 对 1 自动同步至 `~/.cli-proxy-api/aistudio2api-<email>.json`。
   2. `model_provider`：静态目录 + 按账户动态发现 Playground 与隐藏模型目录。
   3. `model_router`：支持 `aistudio/<model>` 前缀及无前缀模型名（如 `gemini-3.8-flash`、`gemini-4-argon`）自动路由。
   4. `scheduler`：复用 AIStudio2API 原生 `AccountPool` 权益分级（Paid / Free）、受限账户识别、并发度与冷却感知调度。
@@ -38,7 +39,7 @@
   6. `request_lifecycle_plugin`：跟踪请求完成度与状态码。
   7. `quota_provider`：在 CPA 控制台实时展示账户权益等级、可用模型数与冷却恢复倒计时，支持一键重置冷却。
   8. `command_line_plugin`：扩展 `--aistudio2api-status` 与 `--aistudio2api-login` 命令行参数。
-  9. `management_api` + 内置控制台页面（`/v0/resource/plugins/aistudio2api/accounts`）：提供单按钮启停控制、本机 Chrome 独立窗口登录、Cookie/StorageState 账户导入、冷却清理与实时运行日志。
+  9. `management_api` + 内置控制台页面（`/v0/resource/plugins/aistudio2api/accounts`）：提供单按钮启停控制、Camoufox 优先 / Chrome 自动回退隔离登录状态展示、Cookie/StorageState 账户导入、冷却清理与实时运行日志。
 ---
 
 ## 架构概览
@@ -51,7 +52,7 @@ flowchart LR
         Router["Model Router & Scheduler"] --> Runtime["AIStudio2API Runtime Manager"]
         Runtime --> Pool["Account Pool & Cooldown Manager"]
         Runtime --> SM["In-Process SpiderMonkey VM (BotGuard WAA)"]
-        UTLS["Firefox 158 uTLS / HTTP2 / HTTP3 Client"]
+        UTLS["Firefox 159 uTLS / HTTP2 / HTTP3 Client"]
     end
     UTLS -->|"MakerSuite RPC (GenerateContent / CodeAssistantOffline)"| Google["Google AI Studio Upstream"]
 ```
@@ -65,12 +66,12 @@ flowchart LR
 
 ### 方式二：从 GitHub Releases 下载预编译包
 1. 前往 [Releases](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases) 下载对应平台的压缩包：
-   - macOS Apple Silicon: `aistudio2api_1.2.16_darwin_arm64.zip`
-   - macOS Intel: `aistudio2api_1.2.16_darwin_amd64.zip`
-   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.2.16_linux_amd64.zip`
-   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.2.16_linux_arm64.zip`
-   - Windows x86_64: `aistudio2api_1.2.16_windows_amd64.zip`
-   - Windows ARM64: `aistudio2api_1.2.16_windows_arm64.zip`
+   - macOS Apple Silicon: `aistudio2api_1.3.2_darwin_arm64.zip`
+   - macOS Intel: `aistudio2api_1.3.2_darwin_amd64.zip`
+   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.3.2_linux_amd64.zip`
+   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.3.2_linux_arm64.zip`
+   - Windows x86_64: `aistudio2api_1.3.2_windows_amd64.zip`
+   - Windows ARM64: `aistudio2api_1.3.2_windows_arm64.zip`
 2. 解压出动态库文件（`aistudio2api.dylib` / `aistudio2api.so` / `aistudio2api.dll`），放入 CLIProxyAPI 的插件目录：
    ```text
    plugins/<goos>/<goarch>/aistudio2api.{dylib,so,dll}
@@ -112,6 +113,8 @@ plugins:
     aistudio2api:
       enabled: true
       waa_backend: "spidermonkey"
+      login_browser: "auto"
+      camoufox_path: ""
       data_dir: "~/.aistudio2api"
       proxy: ""
       warm_workers: 2
@@ -127,7 +130,7 @@ plugins:
 | :--- | :---: | :---: | :--- |
 | `waa_backend` | `enum` | `"spidermonkey"` | BotGuard WAA 运行时后端（固定为进程内 `"spidermonkey"` 引擎，无需外部浏览器） |
 | `login_browser` | `enum` | `"auto"` | 隔离登录浏览器策略：`auto` 优先只读识别本机已安装的 Camoufox 做每账户独立指纹隔离（与 SpiderMonkey 运行时共享 `camoufox-fingerprint.json`），未检测到或启动失败时自动回退 Chrome；`camoufox` 强制使用本机 Camoufox；`chrome` 直接使用 Chrome（绝不自动下载任何浏览器） |
-| `camoufox_path` | `string` | `""` | 可选：手动指定本机已安装的 Camoufox 可执行文件、安装目录或 macOS `.app` 路径（留空时自动扫描环境变量、应用目录、Python/Playwright 缓存与 `PATH`） |
+| `camoufox_path` | `string` | `""` | 可选：手动指定本机已安装的 Camoufox 可执行文件、安装目录或 macOS `.app` 路径（留空时自动扫描独立版 AIStudio2API 桌面端目录、环境变量、应用目录、Python/Playwright 缓存与 `PATH`） |
 | `data_dir` | `string` | `"~/.aistudio2api"` | 插件内部账户状态、WAA 缓存与模型目录存储路径（独立于 `~/.cli-proxy-api` 以避免内部 JSON 被宿主误扫） |
 | `proxy` | `string` | `""` | 访问 Google AI Studio 的上游代理（支持 `http://`、`https://`、`socks5://`） |
 | `warm_workers` | `int` | `2` | 常驻预热的 WAA Worker 数量 |
@@ -215,13 +218,17 @@ plugins:
 
 ### 方式一：在 ECPA / CPA 控制台直接点击「开始登录」（最简便）
 1. 在 EasyCLIProxyAPI（或 CLIProxyAPI 管理中心）的 **OAuth 登录** 或 **插件卡片** 页面找到 **`AIStudio2API`**，直接点击 **「开始登录」**。
-2. 插件会自动在后台弹出一个**本机独立隔离的 Chrome / Edge / Brave 窗口**（使用独立临时 `--user-data-dir` 并关闭 `AutomationControlled` 自动化特征，**不读取本机已有浏览器数据或系统钥匙串**，且不会触发 Google「不安全浏览器」拦截）。
+2. 在默认 `login_browser: "auto"` 策略下，插件会按顺序**只读探测本机已安装的 Camoufox**（`camoufox_path` -> `CAMOUFOX_PATH` -> 插件数据目录 -> 独立版 AIStudio2API 桌面端 `runtime/camoufox` -> 系统应用目录 -> Python / Playwright 缓存 -> `PATH`）：
+   - **检测到 Camoufox**：启动带每账户独立指纹隔离（`camoufox-fingerprint.json` + 出口 IP 语言/时区匹配 + 临时 `flock` Profile）的 Camoufox 窗口，登录完成后与进程内 SpiderMonkey WAA 运行时共享同一套持久化指纹，并自动完成 Google Drive 授权。
+   - **未检测到 Camoufox（或启动失败）**：自动回退弹出**本机独立隔离的 Chrome / Edge / Brave 窗口**（独立临时 `--user-data-dir`，不读取本机已有浏览器数据或系统钥匙串）。
+   - 插件严格遵循官方插件商店规范，**绝不会自动下载 Camoufox 或修改外部安装目录**。
 3. 在弹出的浏览器窗口中登录 Google 账号并进入 AI Studio 后，插件会自动抓取当前隔离会话的凭证、自动关闭窗口并清理临时目录，ECPA 界面将自动完成登录并加载新账号。
 
 ### 方式二：在插件内置管理面板登录或重登
 打开插件内置管理面板（浏览器访问 `http://127.0.0.1:8317/v0/resource/plugins/aistudio2api/accounts`，或在管理中心点击 **「插件 -> AI Studio (WAA)」**）：
-- 点击 **「🌐 启动本机 Chrome 无痕登录」**（或命令行运行 `cli-proxy-api --aistudio2api-login`）即可弹出独立浏览器窗口完成登录；
-- 对已有账户点击列表中的 **「无痕重登」** 即可一键刷新失效凭证。
+- 顶部徽章会实时显示当前生效的登录引擎（如 `登录隔离: Camoufox 159.0-beta.44-stealth.2` 或 `登录回退: Chrome`）；
+- 点击隔离登录按钮（或命令行运行 `cli-proxy-api --aistudio2api-login`）即可弹出独立浏览器窗口完成登录；
+- 对已有账户点击列表中的 **「无痕重登」** 即可复用该账户已有指纹一键刷新失效凭证。
 
 ### 方式三：手动粘贴 Cookie / StorageState 导入（适用于无桌面环境或远程服务器）
 在插件内置管理面板中粘贴包含 `SAPISID` 与 `__Secure-1PSID` 的浏览器请求头 Cookie 字符串、Cookie-Editor JSON 数组或 Playwright `storage-state.json` 内容，点击 **「导入 Cookie / StorageState 账户」**。

@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag (e.g. v1.0.1)"
         required: true
-        default: "v1.3.1"
+        default: "v1.3.2"
 
 permissions:
   contents: write
@@ -142,7 +142,7 @@ jobs:
             export CXX="zig c++ -target aarch64-linux-gnu.2.28"
           fi
           go vet ./...
-          go test ./internal/aistudio ./internal/api ./internal/app ./internal/base64simd ./internal/config ./internal/cpa ./internal/imagecodec/... ./internal/jsonscan ./internal/proxydial ./internal/resample ./internal/waa/...
+          go test ./internal/aistudio ./internal/api ./internal/app ./internal/base64simd ./internal/camoufoxnative ./internal/config ./internal/cpa ./internal/imagecodec/... ./internal/jsonscan ./internal/proxydial ./internal/resample ./internal/waa/...
 
       - name: Build Dynamic Library & Package Zip
         shell: bash

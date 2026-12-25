@@ -13,7 +13,7 @@ import (
 
 const (
 	PluginID      = "aistudio2api"
-	PluginVersion = "1.3.1"
+	PluginVersion = "1.3.2"
 	ProviderID    = "aistudio2api"
 )
 

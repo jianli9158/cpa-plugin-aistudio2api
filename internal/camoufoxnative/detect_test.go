@@ -210,6 +210,50 @@ func TestDetectAndRankLocalCamoufox(t *testing.T) {
 	}
 }
 
+func TestStandaloneAIStudioDesktopRuntimeDetection(t *testing.T) {
+	InvalidateDetectionCache()
+	t.Cleanup(InvalidateDetectionCache)
+
+	t.Setenv("CAMOUFOX_PATH", "")
+	t.Setenv("AISTUDIO2API_CAMOUFOX_PATH", "")
+	t.Setenv("CAMOUFOX_INSTALL_DIR", "")
+	t.Setenv("PLAYWRIGHT_BROWSERS_PATH", "")
+
+	tmp := t.TempDir()
+	hostOS := runtime.GOOS
+	var desktopCamoufoxDir string
+	switch hostOS {
+	case "darwin":
+		t.Setenv("HOME", tmp)
+		desktopCamoufoxDir = filepath.Join(tmp, "Library", "Application Support", "AIStudio2API", "runtime", "camoufox")
+	case "windows":
+		t.Setenv("APPDATA", tmp)
+		desktopCamoufoxDir = filepath.Join(tmp, "AIStudio2API", "runtime", "camoufox")
+	default:
+		t.Setenv("XDG_CONFIG_HOME", tmp)
+		desktopCamoufoxDir = filepath.Join(tmp, "AIStudio2API", "runtime", "camoufox")
+	}
+
+	exe := createFakeCamoufoxInstall(t, desktopCamoufoxDir, hostOS, BuiltinRelease, struct {
+		name          string
+		bidiStealth   bool
+		withWinFonts  bool
+		nonExecutable bool
+		customExeName string
+	}{bidiStealth: true, withWinFonts: true})
+
+	best, found, err := FindBestLocal(DetectOptions{})
+	if err != nil || !found {
+		t.Fatalf("expected standalone AIStudio2API desktop Camoufox to be auto-detected, found=%v err=%v", found, err)
+	}
+	if canonicalPathKey(best.Path, hostOS) != canonicalPathKey(exe, hostOS) {
+		t.Fatalf("expected %s, got %s (source=%s)", exe, best.Path, best.Source)
+	}
+	if best.Source != "aistudio2api_desktop" || !best.Builtin || !best.BiDiStealth {
+		t.Fatalf("unexpected desktop Camoufox metadata: %+v", best)
+	}
+}
+
 func TestValidateExecutableRejectsNonExecutableOnUnix(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix permission test")
