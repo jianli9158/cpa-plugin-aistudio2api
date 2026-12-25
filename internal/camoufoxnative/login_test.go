@@ -266,3 +266,126 @@ func TestBiDiLoginSessionFlowAndDriveAutoConsent(t *testing.T) {
 		t.Fatalf("expected 2 Google origins captured (accounts + aistudio), got %+v", state.Origins)
 	}
 }
+
+func TestBiDiVerifyInjectsCookiesAndPollsUntilVerified(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var (
+		setCookieCount atomic.Int32
+		preloadCount   atomic.Int32
+		hrefCalls      atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var req struct {
+				ID     int            `json:"id"`
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			if err := conn.ReadJSON(&req); err != nil {
+				return
+			}
+			respond := func(result map[string]any) {
+				_ = conn.WriteJSON(map[string]any{"type": "success", "id": req.ID, "result": result})
+			}
+			switch req.Method {
+			case "session.new", "session.subscribe", "session.end":
+				respond(map[string]any{})
+			case "browsingContext.getTree":
+				respond(map[string]any{"contexts": []map[string]any{{"context": "ctx-verify", "url": "about:blank"}}})
+			case "storage.setCookie":
+				setCookieCount.Add(1)
+				respond(map[string]any{})
+			case "script.addPreloadScript":
+				preloadCount.Add(1)
+				respond(map[string]any{"script": "preload-1"})
+			case "browsingContext.navigate":
+				respond(map[string]any{"navigation": "nav-v"})
+			case "script.evaluate":
+				expr, _ := req.Params["expression"].(string)
+				if expr == "location.href" {
+					n := hrefCalls.Add(1)
+					pageURL := "https://aistudio.google.com/verify-account"
+					if n >= 2 {
+						pageURL = "https://aistudio.google.com/prompts/new_chat"
+					}
+					respond(map[string]any{"type": "success", "result": map[string]any{"type": "string", "value": pageURL}})
+					continue
+				}
+				respond(map[string]any{"type": "success", "result": map[string]any{"type": "string", "value": `[{"name":"k","value":"v"}]`}})
+			case "storage.getCookies":
+				respond(map[string]any{
+					"cookies": []map[string]any{
+						{
+							"name":     "SAPISID",
+							"value":    map[string]any{"type": "string", "value": "rotated-sapisid"},
+							"domain":   ".google.com",
+							"path":     "/",
+							"httpOnly": false,
+							"secure":   true,
+							"sameSite": "none",
+						},
+					},
+				})
+			default:
+				respond(map[string]any{})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/session"
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	initial := storageState{
+		Cookies: []storageCookie{{
+			Name:     "SAPISID",
+			Value:    "orig-sapisid",
+			Domain:   ".google.com",
+			Path:     "/",
+			Secure:   true,
+			SameSite: "None",
+		}},
+		Origins: []storageOrigin{{
+			Origin:       "https://aistudio.google.com",
+			LocalStorage: []localStorageItem{{Name: "theme", Value: "dark"}},
+		}},
+	}
+	session, err := attachLoginSessionWithState(ctx, wsURL, nil, initial, VerificationURLForAuthUser(0))
+	if err != nil {
+		t.Fatalf("attachLoginSessionWithState failed: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	if setCookieCount.Load() != 1 || preloadCount.Load() != 1 {
+		t.Fatalf("expected 1 cookie and 1 localStorage preload injected, got cookies=%d preloads=%d", setCookieCount.Load(), preloadCount.Load())
+	}
+
+	var steps []string
+	var checkedLatest []byte
+	origins := map[string]storageOrigin{"https://aistudio.google.com": initial.Origins[0]}
+	pending, latest, err := session.waitVerification(ctx, origins, func(_ context.Context, raw []byte) (bool, error) {
+		checkedLatest = append([]byte(nil), raw...)
+		return false, nil
+	}, func(step string) {
+		steps = append(steps, step)
+	}, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("waitVerification failed: %v", err)
+	}
+	if pending {
+		t.Fatalf("expected verification to complete (pending=false)")
+	}
+	if !strings.Contains(string(checkedLatest), "rotated-sapisid") || !strings.Contains(string(latest), "rotated-sapisid") {
+		t.Fatalf("expected updated cookies passed to verification callback, got %s", string(checkedLatest))
+	}
+	if len(steps) < 2 || steps[0] != "verify" || steps[1] != "verifying" {
+		t.Fatalf("unexpected verify steps: %v", steps)
+	}
+}

@@ -769,6 +769,13 @@ const translations = {
   'Camoufox 登录成功，已自动导入账户: ': 'Camoufox login succeeded and imported account: ',
   'Camoufox 登录未完成: ': 'Camoufox login did not complete: ',
   ' 启动本机 Camoufox 指纹隔离窗口，请使用该谷歌账号完成登录...': ': opened a fingerprint-isolated Camoufox window. Sign in with that Google account...',
+  '同指纹验证': 'Verify (Same Fingerprint)',
+  '浏览器验证': 'Browser Verify',
+  ' 启动同指纹 Camoufox 验证窗口（已自动注入该号 Cookie 与代理），请完成扫码或安全验证...': ': opened same-fingerprint Camoufox verification window (cookies & proxy preloaded). Complete verification...',
+  ' 启动隔离 Chrome 验证窗口（已自动注入该号 Cookie 与代理），请完成扫码或安全验证...': ': opened isolated Chrome verification window (cookies & proxy preloaded). Complete verification...',
+  ' 验证通过，已自动恢复就绪！': ' verified and restored to ready!',
+  ' 验证窗口已关闭，当前仍需验证': ' verification window closed; verification is still required',
+  '打开验证窗口失败: ': 'Failed to open verification window: ',
   '导入 Cookie / StorageState 账户': 'Import Cookie / StorageState account',
   '预览 Cookie 内账号': 'Preview accounts in Cookie',
   '冷却中账户一览': 'Cooldown overview',
@@ -1355,6 +1362,9 @@ function renderAccounts(accounts, cooldowns) {
     const restoreBtn = canRestore
       ? '<button class="success sm" data-action="restore-account" data-id="' + escapeHtml(acc.id) + '">' + escapeHtml(t('恢复就绪')) + '</button>'
       : '';
+    const verifyBtn = (acc.verification_required || acc.state === 'restricted')
+      ? '<button class="warning sm" data-action="verify-account" data-id="' + escapeHtml(acc.id) + '">' + escapeHtml(t('同指纹验证')) + '</button>'
+      : '';
     const clearCooldownBtn = hasCooldown
       ? '<button class="warning sm" data-action="clear-cooldown" data-id="' + escapeHtml(acc.id) + '" data-scope="">' + escapeHtml(t('清除冷却')) + '</button>'
       : '';
@@ -1386,6 +1396,7 @@ function renderAccounts(accounts, cooldowns) {
       '<td>' + detailHtml + '</td>' +
       '<td><div style="display:flex; gap:6px; flex-wrap:nowrap; align-items:center;">' +
         restoreBtn +
+        verifyBtn +
         clearCooldownBtn +
         '<button class="sm" data-action="relogin-account" data-id="' + escapeHtml(acc.id) + '">' + escapeHtml(t('无痕重登')) + '</button>' +
         '<button class="secondary sm" data-action="refresh-account" data-id="' + escapeHtml(acc.id) + '">' + escapeHtml(t('刷新目录')) + '</button>' +
@@ -1664,6 +1675,26 @@ async function reloginAccount(id) {
   }
 }
 
+async function verifyAccountBrowser(id) {
+  const useCamoufox = latestLoginBrowserStatus.active === 'camoufox';
+  try {
+    showToast(t('已为账户 ') + id + (useCamoufox
+      ? t(' 启动同指纹 Camoufox 验证窗口（已自动注入该号 Cookie 与代理），请完成扫码或安全验证...')
+      : t(' 启动隔离 Chrome 验证窗口（已自动注入该号 Cookie 与代理），请完成扫码或安全验证...')), false);
+    const res = await apiCall('/v0/management/aistudio2api/accounts/verify', 'POST', { account_id: id });
+    const accId = res.account ? res.account.id : id;
+    if (res.verification_required) {
+      showToast(t('账户 ') + accId + t(' 验证窗口已关闭，当前仍需验证'), true);
+    } else {
+      showToast(t('账户 ') + accId + t(' 验证通过，已自动恢复就绪！'), false);
+    }
+    await loadStatus();
+    loadLogs();
+  } catch (e) {
+    showToast(t('打开验证窗口失败: ') + e.message, true);
+  }
+}
+
 async function importCookieAccount() {
   const cookies = document.getElementById('accCookies').value.trim();
   if (!cookies) {
@@ -1929,6 +1960,7 @@ document.addEventListener('click', e => {
     case 'cancel-proxy': cancelEditProxy(); break;
     case 'clear-cooldown': clearCooldowns(id, btn.dataset.scope || ''); break;
     case 'relogin-account': reloginAccount(id); break;
+    case 'verify-account': verifyAccountBrowser(id); break;
     case 'refresh-account': refreshAccount(id); break;
     case 'toggle-account': toggleAccount(id, btn.dataset.enabled === 'true'); break;
     case 'restore-account': restoreAccount(id); break;

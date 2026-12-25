@@ -124,11 +124,14 @@ type AdaptiveLoginDriver struct {
 	// 以下钩子供单元测试注入，生产环境使用默认实现
 	detectCamoufox func(camoufoxnative.DetectOptions) (camoufoxnative.LocalInstallation, bool, error)
 	camoufoxLogin  func(context.Context, camoufoxnative.LoginOptions) (camoufoxnative.LoginResult, error)
+	camoufoxVerify func(context.Context, camoufoxnative.VerifyOptions) (bool, error)
 	chromeDriver   IsolatedLoginDriver
+	chromeVerifier AccountVerifyDriver
 	resolveEmail   func(context.Context, *StorageState, string) (string, error)
 }
 
 var _ IsolatedLoginDriver = (*AdaptiveLoginDriver)(nil)
+var _ AccountVerifyDriver = (*AdaptiveLoginDriver)(nil)
 
 // NewAdaptiveLoginDriver 创建 Camoufox 优先 + Chrome 回退登录驱动
 func NewAdaptiveLoginDriver(opts AdaptiveLoginOptions) (*AdaptiveLoginDriver, error) {
@@ -149,7 +152,9 @@ func NewAdaptiveLoginDriver(opts AdaptiveLoginOptions) (*AdaptiveLoginDriver, er
 		logf:           opts.Log,
 		detectCamoufox: camoufoxnative.FindBestLocal,
 		camoufoxLogin:  camoufoxnative.Login,
+		camoufoxVerify: camoufoxnative.Verify,
 		chromeDriver:   chrome,
+		chromeVerifier: chrome,
 		resolveEmail:   resolveEmailViaHTTP,
 	}, nil
 }
@@ -293,4 +298,87 @@ func (d *AdaptiveLoginDriver) Login(ctx context.Context, request IsolatedLoginRe
 		res.Saved = true
 	}
 	return res, nil
+}
+
+// Verify 按当前模式使用同一份账户指纹、代理与 Cookie 打开 AI Studio 验证页（verify-account）并自动核对，
+// Camoufox 优先；auto 模式下未找到 Camoufox 或 Camoufox 启动失败时自动回退 Chrome
+func (d *AdaptiveLoginDriver) Verify(ctx context.Context, request AccountVerifyRequest) (bool, error) {
+	d.mu.RLock()
+	mode := d.mode
+	camoufoxPath := d.camoufoxPath
+	extraDirs := slices.Clone(d.extraDirs)
+	chrome := d.chromeVerifier
+	detect := d.detectCamoufox
+	verifyFox := d.camoufoxVerify
+	d.mu.RUnlock()
+
+	if mode == LoginBrowserChrome {
+		d.log("INFO", "按配置使用本机 Chrome 独立窗口打开账户验证页", "login_browser", mode)
+		return chrome.Verify(ctx, request)
+	}
+
+	install, found, detectErr := detect(camoufoxnative.DetectOptions{
+		ExplicitPath: camoufoxPath,
+		ExtraDirs:    extraDirs,
+	})
+	if !found {
+		if mode == LoginBrowserCamoufox {
+			if detectErr != nil {
+				return true, fmt.Errorf("已强制使用 Camoufox 验证但路径不可用: %w", detectErr)
+			}
+			return true, errors.New("未检测到本机已安装的 Camoufox（本插件遵循官方商店规范不会自动下载）；请自行安装 Camoufox、在配置中指定 camoufox_path，或将 login_browser 改为 auto / chrome")
+		}
+		if detectErr != nil {
+			d.log("WARN", "指定的 Camoufox 不可用，回退至本机 Chrome 独立窗口打开账户验证页", "error", detectErr)
+		} else {
+			d.log("INFO", "本机未检测到 Camoufox，回退至本机 Chrome 独立窗口打开账户验证页")
+		}
+		return chrome.Verify(ctx, request)
+	}
+
+	encoded, err := json.Marshal(request.StorageState)
+	if err != nil {
+		return true, fmt.Errorf("编码账户认证状态: %w", err)
+	}
+	d.log("INFO", "使用本机 Camoufox 复用账户持久化指纹打开官网验证页",
+		"path", install.Path,
+		"version", install.Version,
+		"source", install.Source,
+	)
+
+	opts := camoufoxnative.VerifyOptions{
+		ExecutablePath:   install.Path,
+		Build:            install.BuildInfo,
+		Directory:        request.Directory,
+		StorageStateJSON: encoded,
+		AuthUser:         request.AuthUser,
+		Locale:           request.Locale,
+		Timezone:         request.Timezone,
+		Proxy:            request.Proxy,
+		Timeout:          15 * time.Minute,
+		OnVerifyStep:     request.OnVerifyStep,
+		PollInterval:     request.PollInterval,
+	}
+	if request.CheckVerification != nil {
+		opts.CheckVerification = func(callbackCtx context.Context, raw []byte) (bool, error) {
+			var state StorageState
+			if len(raw) > 0 {
+				if uErr := json.Unmarshal(raw, &state); uErr != nil {
+					return true, fmt.Errorf("解析验证状态: %w", uErr)
+				}
+			}
+			return request.CheckVerification(callbackCtx, state)
+		}
+	}
+
+	pending, err := verifyFox(ctx, opts)
+	if err != nil {
+		var launchErr *camoufoxnative.LaunchError
+		if mode == LoginBrowserAuto && errors.As(err, &launchErr) && ctx.Err() == nil {
+			d.log("WARN", "本机 Camoufox 验证窗口启动失败，自动回退至本机 Chrome", "path", install.Path, "error", err)
+			return chrome.Verify(ctx, request)
+		}
+		return true, err
+	}
+	return pending, nil
 }

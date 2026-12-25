@@ -34,6 +34,7 @@ type AdminService interface {
 	SetAccountState(ctx context.Context, accountID string, state string) (AdminAccount, error)
 	DeleteAccount(context.Context, string) error
 	LoginAccount(context.Context, string, *camoufoxnative.LiveView) (AdminAccount, error)
+	VerifyAccount(context.Context, string, *camoufoxnative.LiveView) (AdminAccount, error)
 	RefreshAccount(context.Context, string) (AdminAccountRefresh, error)
 	StartService(context.Context) (AdminStatus, error)
 	StopService(context.Context) (AdminStatus, error)
@@ -495,6 +496,7 @@ func (s *server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/accounts/{id}/state", s.handleSetAccountState)
 	mux.HandleFunc("DELETE /api/accounts/{id}", s.handleDeleteAccount)
 	mux.HandleFunc("POST /api/accounts/{id}/login", s.handleLoginAccount)
+	mux.HandleFunc("POST /api/accounts/{id}/verify", s.handleVerifyAccount)
 	mux.HandleFunc("GET /api/login-view/{view}", s.handleLoginView)
 	mux.HandleFunc("POST /api/accounts/{id}/refresh", s.handleRefreshAccount)
 	mux.HandleFunc("POST /api/accounts/refresh", s.handleRefreshAccounts)

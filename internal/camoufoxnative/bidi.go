@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -257,6 +260,96 @@ func (client *bidiClient) evaluateString(ctx context.Context, contextID, express
 	}
 	value, _ := result["value"].(string)
 	return value, nil
+}
+
+// installCookies 按 storage state 顺序与分区将已有账户的 Cookie 恢复进隔离 Camoufox（用于账户验证页复用同一会话）
+func (client *bidiClient) installCookies(ctx context.Context, cookies []storageCookie) error {
+	for _, item := range cookies {
+		cookie := map[string]any{
+			"name":     item.Name,
+			"value":    map[string]any{"type": "string", "value": item.Value},
+			"domain":   item.Domain,
+			"path":     item.Path,
+			"httpOnly": item.HTTPOnly,
+			"secure":   item.Secure,
+		}
+		if item.Expires > 0 {
+			cookie["expiry"] = int64(math.Floor(item.Expires))
+		}
+		sameSite := strings.ToLower(strings.TrimSpace(item.SameSite))
+		if sameSite == "strict" || sameSite == "lax" || (sameSite == "none" && item.Secure) {
+			cookie["sameSite"] = sameSite
+		}
+		params := map[string]any{"cookie": cookie}
+		if item.PartitionKey != "" {
+			sourceOrigin := item.PartitionKey
+			if strings.HasPrefix(sourceOrigin, "(") && strings.HasSuffix(sourceOrigin, ")") {
+				parts := strings.Split(sourceOrigin[1:len(sourceOrigin)-1], ",")
+				if len(parts) >= 2 && (parts[0] == "http" || parts[0] == "https") && parts[1] != "" {
+					sourceOrigin = parts[0] + "://" + parts[1]
+					if len(parts) >= 3 && parts[2] != "" {
+						if _, portErr := strconv.Atoi(parts[2]); portErr == nil {
+							sourceOrigin += ":" + parts[2]
+						}
+					}
+				}
+			} else if parsed, err := url.Parse(sourceOrigin); err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != "" {
+				sourceOrigin = parsed.Scheme + "://" + parsed.Host
+			}
+			params["partition"] = map[string]any{
+				"type":         "storageKey",
+				"sourceOrigin": sourceOrigin,
+			}
+		}
+		if _, err := client.command(ctx, "storage.setCookie", params); err != nil {
+			if item.PartitionKey != "" {
+				slog.Warn("跳过无法恢复的分区 Cookie", "name", item.Name, "domain", item.Domain, "partition_key", item.PartitionKey, "error", err)
+				continue
+			}
+			return fmt.Errorf("写入 Cookie %s: %w", item.Name, err)
+		}
+	}
+	return nil
+}
+
+const localStorageSandbox = "aistudio2api-storage"
+
+// installLocalStorage 在站点脚本执行前按 origin 恢复已有账户的 localStorage
+func (client *bidiClient) installLocalStorage(ctx context.Context, contextID string, origins []storageOrigin) error {
+	values := make(map[string]map[string]string, len(origins))
+	for _, origin := range origins {
+		if len(origin.LocalStorage) == 0 {
+			continue
+		}
+		items := make(map[string]string, len(origin.LocalStorage))
+		for _, item := range origin.LocalStorage {
+			items[item.Name] = item.Value
+		}
+		values[origin.Origin] = items
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return err
+	}
+	function := fmt.Sprintf(`() => {
+  const all = %s;
+  const current = all[location.origin];
+  if (!current) return;
+  for (const [name, value] of Object.entries(current)) {
+    if (localStorage.getItem(name) === null) localStorage.setItem(name, value);
+  }
+}`, encoded)
+	if _, err := client.command(ctx, "script.addPreloadScript", map[string]any{
+		"functionDeclaration": function,
+		"contexts":            []string{contextID},
+		"sandbox":             localStorageSandbox,
+	}); err != nil {
+		return fmt.Errorf("安装 localStorage preload: %w", err)
+	}
+	return nil
 }
 
 func remoteBytesValue(raw any) string {

@@ -101,6 +101,7 @@ func (p *Plugin) handleManagementRegister() (any, error) {
 			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts", Description: "Import AIStudio2API account from Cookie header or StorageState JSON"},
 			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/login-browser", Description: "Launch local isolated browser (Camoufox if installed, else Chrome) to sign in to Google AI Studio and auto-import account"},
 			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/relogin", Description: "Re-authenticate an existing AIStudio2API account via local isolated browser (Camoufox if installed, else Chrome)"},
+			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/verify", Description: "Open AI Studio verify-account page in isolated browser reusing the account's persisted fingerprint, proxy, and cookies"},
 			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/discover-cookies", Description: "Discover Google accounts inside pasted Cookie text"},
 			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/refresh", Description: "Refresh an account's model catalog and benefit tier"},
 			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/update", Description: "Update account settings (enabled, proxy, locale, timezone)"},
@@ -279,6 +280,34 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		_ = p.SyncAccountToHostAuth(req.HostCallbackID, updated)
 		p.startRuntimeAsync(rt)
 		return jsonManagementResponse(http.StatusOK, map[string]any{"account": redactAdminAccount(updated)}), nil
+	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/verify":
+		if !p.chromeLogin.TryLock() {
+			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "已有一个本机隔离登录或验证窗口正在进行中，请在该窗口完成后重试"}), nil
+		}
+		defer p.chromeLogin.Unlock()
+		var body struct {
+			AccountID string `json:"account_id"`
+		}
+		if len(req.Body) > 0 {
+			_ = json.Unmarshal(req.Body, &body)
+		}
+		accountID := strings.TrimSpace(body.AccountID)
+		if accountID == "" {
+			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "account_id is required"}), nil
+		}
+		verified, err := rt.Admin.VerifyAccount(p.ctx, accountID, nil)
+		if err != nil {
+			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
+		}
+		if verified.Enabled {
+			p.serviceStopped.Store(false)
+		}
+		_ = p.SyncAccountToHostAuth(req.HostCallbackID, verified)
+		p.startRuntimeAsync(rt)
+		return jsonManagementResponse(http.StatusOK, map[string]any{
+			"account":               redactAdminAccount(verified),
+			"verification_required": verified.VerificationRequired,
+		}), nil
 	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/discover-cookies":
 		var input api.CookieImportInput
 		if err := json.Unmarshal(req.Body, &input); err != nil {

@@ -1692,8 +1692,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.3.2" {
-		t.Fatalf("expected plugin version 1.3.2, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.3.3" {
+		t.Fatalf("expected plugin version 1.3.3, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -1942,5 +1942,27 @@ func TestCamoufoxLoginBrowserDetectionStatusAndHotReload(t *testing.T) {
 	}
 	if statusBody2["active_login_browser"] == "camoufox" {
 		t.Fatalf("active_login_browser must not be camoufox when login_browser=chrome, got %+v", statusBody2)
+	}
+
+	// Verify route is registered in management.register and validates account_id
+	routesRaw, err := p.HandleMethod(pluginabi.MethodManagementRegister, nil)
+	if err != nil {
+		t.Fatalf("management.routes failed: %v", err)
+	}
+	routesJSON, _ := json.Marshal(routesRaw)
+	if !strings.Contains(string(routesJSON), "/v0/management/aistudio2api/accounts/verify") {
+		t.Fatalf("expected /v0/management/aistudio2api/accounts/verify route registered")
+	}
+	verifyReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/aistudio2api/accounts/verify",
+		Body:   []byte(`{}`),
+	})
+	verifyRaw, err := p.HandleMethod(pluginabi.MethodManagementHandle, verifyReq)
+	if err != nil {
+		t.Fatalf("verify request failed: %v", err)
+	}
+	if verifyRaw.(pluginapi.ManagementResponse).StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when account_id missing on verify, got %d", verifyRaw.(pluginapi.ManagementResponse).StatusCode)
 	}
 }

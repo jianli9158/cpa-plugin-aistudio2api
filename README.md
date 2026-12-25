@@ -66,12 +66,12 @@ flowchart LR
 
 ### 方式二：从 GitHub Releases 下载预编译包
 1. 前往 [Releases](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases) 下载对应平台的压缩包：
-   - macOS Apple Silicon: `aistudio2api_1.3.2_darwin_arm64.zip`
-   - macOS Intel: `aistudio2api_1.3.2_darwin_amd64.zip`
-   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.3.2_linux_amd64.zip`
-   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.3.2_linux_arm64.zip`
-   - Windows x86_64: `aistudio2api_1.3.2_windows_amd64.zip`
-   - Windows ARM64: `aistudio2api_1.3.2_windows_arm64.zip`
+   - macOS Apple Silicon: `aistudio2api_1.3.3_darwin_arm64.zip`
+   - macOS Intel: `aistudio2api_1.3.3_darwin_amd64.zip`
+   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.3.3_linux_amd64.zip`
+   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.3.3_linux_arm64.zip`
+   - Windows x86_64: `aistudio2api_1.3.3_windows_amd64.zip`
+   - Windows ARM64: `aistudio2api_1.3.3_windows_arm64.zip`
 2. 解压出动态库文件（`aistudio2api.dylib` / `aistudio2api.so` / `aistudio2api.dll`），放入 CLIProxyAPI 的插件目录：
    ```text
    plugins/<goos>/<goarch>/aistudio2api.{dylib,so,dll}
@@ -228,7 +228,8 @@ plugins:
 打开插件内置管理面板（浏览器访问 `http://127.0.0.1:8317/v0/resource/plugins/aistudio2api/accounts`，或在管理中心点击 **「插件 -> AI Studio (WAA)」**）：
 - 顶部徽章会实时显示当前生效的登录引擎（如 `登录隔离: Camoufox 159.0-beta.44-stealth.2` 或 `登录回退: Chrome`）；
 - 点击隔离登录按钮（或命令行运行 `cli-proxy-api --aistudio2api-login`）即可弹出独立浏览器窗口完成登录；
-- 对已有账户点击列表中的 **「无痕重登」** 即可复用该账户已有指纹一键刷新失效凭证。
+- 对已有账户点击列表中的 **「无痕重登」** 即可复用该账户持久化的 `camoufox-fingerprint.json`、代理与地域/时区指纹一键刷新凭证；
+- 当账号触发官网 `verify-account` 安全/扫码验证时，点击账户行的 **「同指纹验证」**（`/v0/management/aistudio2api/accounts/verify`）将复用该账号同一份持久化指纹与代理，并**自动注入该号已有 Cookie / localStorage** 直接打开官网验证页，验证通过后自动轮询回写新 Cookie 并恢复就绪。
 
 ### 方式三：手动粘贴 Cookie / StorageState 导入（适用于无桌面环境或远程服务器）
 在插件内置管理面板中粘贴包含 `SAPISID` 与 `__Secure-1PSID` 的浏览器请求头 Cookie 字符串、Cookie-Editor JSON 数组或 Playwright `storage-state.json` 内容，点击 **「导入 Cookie / StorageState 账户」**。

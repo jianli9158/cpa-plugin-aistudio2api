@@ -66,12 +66,12 @@ Open the CLIProxyAPI Management Center (or EasyCLIProxyAPI desktop app), navigat
 
 ### Option 2: Download Prebuilt Binary from GitHub Releases
 1. Download the archive for your platform from [Releases](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases):
-   - macOS Apple Silicon: `aistudio2api_1.3.2_darwin_arm64.zip`
-   - macOS Intel: `aistudio2api_1.3.2_darwin_amd64.zip`
-   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.3.2_linux_amd64.zip`
-   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.3.2_linux_arm64.zip`
-   - Windows x86_64: `aistudio2api_1.3.2_windows_amd64.zip`
-   - Windows ARM64: `aistudio2api_1.3.2_windows_arm64.zip`
+   - macOS Apple Silicon: `aistudio2api_1.3.3_darwin_arm64.zip`
+   - macOS Intel: `aistudio2api_1.3.3_darwin_amd64.zip`
+   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.3.3_linux_amd64.zip`
+   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.3.3_linux_arm64.zip`
+   - Windows x86_64: `aistudio2api_1.3.3_windows_amd64.zip`
+   - Windows ARM64: `aistudio2api_1.3.3_windows_arm64.zip`
 2. Extract the dynamic library (`aistudio2api.dylib` / `aistudio2api.so` / `aistudio2api.dll`) into CLIProxyAPI's plugin directory:
    ```text
    plugins/<goos>/<goarch>/aistudio2api.{dylib,so,dll}
@@ -228,7 +228,8 @@ When CLIProxyAPI starts, the plugin **automatically starts and pre-warms** in th
 Open the embedded plugin console (`http://127.0.0.1:8317/v0/resource/plugins/aistudio2api/accounts`, or click **Plugins -> AI Studio (WAA)** in the sidebar):
 - The top badge displays the active login isolation engine in real time (e.g. `Login isolation: Camoufox 159.0-beta.44-stealth.2` or `Login fallback: Chrome`);
 - Click the isolated login button (or run `cli-proxy-api --aistudio2api-login`) to sign in via an isolated browser window;
-- Click **Incognito Relogin** on any existing account row to refresh expired credentials while preserving its persisted fingerprint.
+- Click **Incognito Relogin** on any existing account row to refresh expired credentials while reusing its persisted `camoufox-fingerprint.json`, proxy, and locale/timezone;
+- When an account hits Google's `verify-account` challenge, click **Verify (Same Fingerprint)** (`/v0/management/aistudio2api/accounts/verify`) to launch the isolated browser with that account's exact persisted fingerprint, proxy, and pre-injected Cookie/localStorage straight on the verification page, automatically syncing rotated cookies and restoring readiness once verified.
 
 ### Method 3: Cookie / StorageState Import (For Headless / Remote Servers)
 Paste a browser request Cookie header (containing `SAPISID` and `__Secure-1PSID`), a Cookie-Editor JSON array, or a Playwright `storage-state.json` document in the plugin console and click **Import Cookie / StorageState Account**.

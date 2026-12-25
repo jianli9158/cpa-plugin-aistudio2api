@@ -321,6 +321,30 @@ func (s *server) handleLoginAccount(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *server) handleVerifyAccount(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		View string `json:"view"`
+	}
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &input); err != nil {
+			writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+	}
+	id := r.PathValue("id")
+	view, release := s.loginView(r, input.View)
+	task := AccountTask{Kind: "verify", Items: []AccountTaskItem{{Label: id, State: "pending"}}}
+	if view != nil {
+		task.View = input.View
+	}
+	s.startAccountTask(w, r, task, func(ctx context.Context, update accountTaskUpdate) {
+		defer release()
+		runAccountTaskItems(ctx, update, 1, func(ctx context.Context, _ int) (AdminAccount, error) {
+			return s.config.Admin.VerifyAccount(ctx, id, view)
+		})
+	})
+}
+
 const refreshTaskConcurrency = 4
 
 func (s *server) handleRefreshAccounts(w http.ResponseWriter, r *http.Request) {

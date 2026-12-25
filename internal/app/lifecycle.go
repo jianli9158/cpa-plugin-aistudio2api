@@ -44,6 +44,7 @@ type generationAdmin interface {
 	SetAccountState(ctx context.Context, accountID string, state string) (api.AdminAccount, error)
 	DeleteAccount(context.Context, string) error
 	LoginAccount(context.Context, string, *camoufoxnative.LiveView) (api.AdminAccount, error)
+	VerifyAccount(context.Context, string, *camoufoxnative.LiveView) (api.AdminAccount, error)
 	RefreshAccount(context.Context, string) (api.AdminAccountRefresh, error)
 	StartService(context.Context) (api.AdminStatus, error)
 	StopService(context.Context) (api.AdminStatus, error)
@@ -732,6 +733,11 @@ func (manager *runtimeManager) DeleteAccount(ctx context.Context, id string) err
 // LoginAccount 在当前生成服务登录账户，登录期间不阻止生成服务换代，结果提交到提交时的生成服务
 func (manager *runtimeManager) LoginAccount(ctx context.Context, id string, view *camoufoxnative.LiveView) (api.AdminAccount, error) {
 	return manager.currentAdmin().LoginAccount(ctx, id, view)
+}
+
+// VerifyAccount 使用账户已持久化的环境指纹与 Cookie 打开官网验证页并核对验证状态，验证期间不阻止生成服务换代
+func (manager *runtimeManager) VerifyAccount(ctx context.Context, id string, view *camoufoxnative.LiveView) (api.AdminAccount, error) {
+	return manager.currentAdmin().VerifyAccount(ctx, id, view)
 }
 
 // RefreshAccount 在当前生成服务立即刷新账户状态，刷新期间不阻止生成服务换代

@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/proxydial"
 	"github.com/gorilla/websocket"
 )
@@ -112,6 +113,7 @@ type NativeLoginDriver struct {
 }
 
 var _ IsolatedLoginDriver = (*NativeLoginDriver)(nil)
+var _ AccountVerifyDriver = (*NativeLoginDriver)(nil)
 
 func NewNativeLoginDriver(browserPath string, timeout time.Duration) (*NativeLoginDriver, error) {
 	if timeout <= 0 {
@@ -757,6 +759,328 @@ func resolveEmailViaHTTP(ctx context.Context, state *StorageState, proxy string)
 		return "", err
 	}
 	return strings.ToLower(strings.TrimSpace(email)), nil
+}
+
+// Verify 启动隔离本机 Chrome 窗口，注入已有账户 Cookie 与 localStorage 后直接打开 AI Studio 验证页，
+// 在页面离开验证页或定时轮询时回调 CheckVerification 自动核对，返回结束时账户是否仍需验证
+func (d *NativeLoginDriver) Verify(ctx context.Context, request AccountVerifyRequest) (bool, error) {
+	if !camoufoxnative.HasDisplay() {
+		return true, camoufoxnative.ErrNoDisplay
+	}
+	if len(request.StorageState.Cookies) == 0 {
+		return true, errors.New("账户没有可用于验证的 Cookie")
+	}
+	chromeBin := strings.TrimSpace(d.chromePath)
+	if chromeBin == "" {
+		var err error
+		chromeBin, err = FindLocalChromeBinary()
+		if err != nil {
+			return true, err
+		}
+	}
+
+	timeout := 15 * time.Minute
+	verifyCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	userDataDir, err := os.MkdirTemp("", "aistudio2api-chrome-verify-*")
+	if err != nil {
+		return true, fmt.Errorf("创建隔离 Chrome 验证目录失败: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(userDataDir) }()
+
+	args := []string{
+		"--user-data-dir=" + userDataDir,
+		"--remote-debugging-port=0",
+		"--disable-blink-features=AutomationControlled",
+		"--disable-features=EnableBoundSessionCredentials,DeviceBoundSessions,PersistDeviceBoundSessions,EnableChromeRefreshTokenBinding",
+		"--exclude-switches=enable-automation",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--new-window",
+	}
+	if proxy := strings.TrimSpace(request.Proxy); proxy != "" {
+		parsedProxy, parseErr := url.Parse(proxy)
+		if parseErr != nil {
+			return true, fmt.Errorf("解析验证代理失败: %w", parseErr)
+		}
+		if parsedProxy.User != nil {
+			relay, relayErr := proxydial.StartRelay(parsedProxy)
+			if relayErr != nil {
+				return true, fmt.Errorf("启动验证代理中转失败: %w", relayErr)
+			}
+			defer relay.Close()
+			proxy = "socks5://" + relay.Addr().String()
+		}
+		args = append(args, "--proxy-server="+proxy)
+	}
+	if locale := strings.TrimSpace(request.Locale); locale != "" {
+		args = append(args, "--lang="+locale)
+	}
+	args = append(args, "about:blank")
+
+	cmd := exec.Command(chromeBin, args...)
+	if err := cmd.Start(); err != nil {
+		return true, fmt.Errorf("启动本机 Chrome 验证窗口失败: %w", err)
+	}
+
+	var exited atomic.Bool
+	var exitMu sync.Mutex
+	var exitErr error
+	waitDone := make(chan struct{})
+	go func() {
+		err := cmd.Wait()
+		exitMu.Lock()
+		exitErr = err
+		exitMu.Unlock()
+		exited.Store(true)
+		close(waitDone)
+	}()
+	readExitErr := func() error {
+		exitMu.Lock()
+		defer exitMu.Unlock()
+		return exitErr
+	}
+
+	var debugPort atomic.Int64
+	defer func() {
+		if port := int(debugPort.Load()); port > 0 {
+			if targetWS := discoverBrowserWSURL(port); targetWS != "" {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = cdpCloseBrowser(closeCtx, targetWS)
+				closeCancel()
+			}
+		}
+		if !exited.Load() && cmd.Process != nil {
+			if runtime.GOOS == "windows" {
+				_ = exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+			}
+			_ = cmd.Process.Kill()
+		}
+		select {
+		case <-waitDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	port, detached, err := waitForDevToolsActivePortWithGrace(verifyCtx, userDataDir, &exited, waitDone, readExitErr, 8*time.Second)
+	if err != nil {
+		return true, err
+	}
+	debugPort.Store(int64(port))
+
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	var mainPageWS string
+	for mainPageWS == "" {
+		if verifyCtx.Err() != nil {
+			return true, nil
+		}
+		targets, listErr := listCDPTargets(verifyCtx, httpClient, port)
+		if listErr == nil {
+			for i := range targets {
+				if targets[i].Type == "page" && targets[i].WebSocketDebuggerURL != "" {
+					mainPageWS = targets[i].WebSocketDebuggerURL
+					break
+				}
+			}
+		}
+		if mainPageWS != "" {
+			break
+		}
+		if !detached && exited.Load() {
+			return true, nil
+		}
+		select {
+		case <-verifyCtx.Done():
+			return true, nil
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
+	if err := cdpInstallVerifyState(verifyCtx, mainPageWS, request.StorageState); err != nil {
+		return true, fmt.Errorf("注入账户验证 Cookie 失败: %w", err)
+	}
+	verifyURL := camoufoxnative.VerificationURLForAuthUser(request.AuthUser)
+	if err := cdpNavigate(verifyCtx, mainPageWS, verifyURL); err != nil {
+		return true, fmt.Errorf("打开账户验证页失败: %w", err)
+	}
+
+	pollInterval := request.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = 10 * time.Second
+	}
+	if request.OnVerifyStep != nil {
+		request.OnVerifyStep("verify")
+	}
+	sawVerifyPage := false
+	checkedAppPage := false
+	lastCheck := time.Now()
+	consecutiveErrors := 0
+
+	for {
+		if verifyCtx.Err() != nil {
+			return true, nil
+		}
+		targets, listErr := listCDPTargets(verifyCtx, httpClient, port)
+		if listErr != nil {
+			consecutiveErrors++
+			if (!detached && exited.Load()) || (detached && consecutiveErrors >= 3) {
+				return true, nil
+			}
+			select {
+			case <-verifyCtx.Done():
+				return true, nil
+			case <-time.After(400 * time.Millisecond):
+				continue
+			}
+		}
+		consecutiveErrors = 0
+		if !detached && exited.Load() {
+			detached = true
+		}
+
+		var page *cdpPageTarget
+		for i := range targets {
+			if targets[i].Type != "page" || targets[i].WebSocketDebuggerURL == "" {
+				continue
+			}
+			if strings.Contains(targets[i].URL, "aistudio.google.com") {
+				page = &targets[i]
+				break
+			}
+			if page == nil {
+				page = &targets[i]
+			}
+		}
+		if page == nil {
+			return true, nil
+		}
+		pageURL := strings.TrimSpace(page.URL)
+		isVerify := isChromeVerifyURL(pageURL)
+		isApp := strings.Contains(pageURL, "aistudio.google.com") && !isVerify
+		if isVerify {
+			sawVerifyPage = true
+			checkedAppPage = false
+		}
+		leftVerify := isApp && (sawVerifyPage || !checkedAppPage)
+		due := time.Since(lastCheck) >= pollInterval
+		if request.CheckVerification != nil && (leftVerify || due) {
+			var latest StorageState
+			if captured, _, capErr := inspectAIStudioPage(verifyCtx, page.WebSocketDebuggerURL); capErr == nil {
+				latest = captured
+			}
+			if request.OnVerifyStep != nil {
+				request.OnVerifyStep("verifying")
+			}
+			needVerify, checkErr := request.CheckVerification(verifyCtx, latest)
+			lastCheck = time.Now()
+			if checkErr == nil && !needVerify {
+				return false, nil
+			}
+			if verifyCtx.Err() != nil {
+				return true, nil
+			}
+			if leftVerify {
+				sawVerifyPage = false
+				checkedAppPage = true
+			}
+			if request.OnVerifyStep != nil {
+				request.OnVerifyStep("verify")
+			}
+		}
+		select {
+		case <-verifyCtx.Done():
+			return true, nil
+		case <-time.After(400 * time.Millisecond):
+		}
+	}
+}
+
+func isChromeVerifyURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(parsed.Hostname(), "aistudio.google.com") {
+		return false
+	}
+	cleanPath := strings.TrimSuffix(parsed.Path, "/")
+	return cleanPath == "/verify-account" || strings.HasSuffix(cleanPath, "/verify-account")
+}
+
+func cdpInstallVerifyState(ctx context.Context, pageWS string, state StorageState) error {
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
+	conn, _, err := dialer.DialContext(callCtx, pageWS, nil)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	var out map[string]any
+	_ = cdpCall(callCtx, conn, 1, "Page.enable", map[string]any{}, &out)
+	_ = cdpCall(callCtx, conn, 2, "Network.enable", map[string]any{}, &out)
+	_ = cdpCall(callCtx, conn, 3, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+		"source": stealthInitScript,
+	}, &out)
+
+	// 恢复各 origin 的 localStorage
+	values := make(map[string]map[string]string, len(state.Origins))
+	for _, origin := range state.Origins {
+		if len(origin.LocalStorage) == 0 {
+			continue
+		}
+		items := make(map[string]string, len(origin.LocalStorage))
+		for _, item := range origin.LocalStorage {
+			items[item.Name] = item.Value
+		}
+		values[origin.Origin] = items
+	}
+	if len(values) > 0 {
+		if encoded, mErr := json.Marshal(values); mErr == nil {
+			lsScript := fmt.Sprintf(`(() => { try { const all = %s; const cur = all[location.origin]; if (!cur) return; for (const [k, v] of Object.entries(cur)) { if (localStorage.getItem(k) === null) localStorage.setItem(k, v); } } catch {} })();`, encoded)
+			_ = cdpCall(callCtx, conn, 4, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+				"source": lsScript,
+			}, &out)
+		}
+	}
+
+	cookies := make([]map[string]any, 0, len(state.Cookies))
+	for _, item := range state.Cookies {
+		if item.Name == "" || item.Domain == "" {
+			continue
+		}
+		path := item.Path
+		if path == "" {
+			path = "/"
+		}
+		c := map[string]any{
+			"name":     item.Name,
+			"value":    item.Value,
+			"domain":   item.Domain,
+			"path":     path,
+			"httpOnly": item.HTTPOnly,
+			"secure":   item.Secure,
+		}
+		if item.Expires > 0 {
+			c["expires"] = item.Expires
+		}
+		switch strings.ToLower(strings.TrimSpace(item.SameSite)) {
+		case "strict":
+			c["sameSite"] = "Strict"
+		case "lax":
+			c["sameSite"] = "Lax"
+		case "none":
+			if item.Secure {
+				c["sameSite"] = "None"
+			}
+		}
+		cookies = append(cookies, c)
+	}
+	if len(cookies) > 0 {
+		if err := cdpCall(callCtx, conn, 5, "Network.setCookies", map[string]any{"cookies": cookies}, &out); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func cdpCloseBrowser(ctx context.Context, pageWS string) error {

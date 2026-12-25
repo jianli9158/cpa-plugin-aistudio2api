@@ -256,8 +256,13 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 	}
 	target, done := admin.accountCommit()
 	var account *aistudio.Account
-	if _, exists := target.accountIDs()[strings.ToLower(strings.TrimSpace(result.Email))]; exists {
-		account, err = target.updateImportedAccount(ctx, result.Email, 0, accountConfig.Note, result.StorageState, directory)
+	if existing, lookupErr := target.pool.Account(result.Email); lookupErr == nil {
+		// 已有账户通过“添加账户”入口重新登录时，若账户目录已有持久化指纹则保留原指纹，仅替换新认证 Cookie
+		fpDir := directory
+		if _, statErr := os.Stat(filepath.Join(existing.Directory, "camoufox-fingerprint.json")); statErr == nil {
+			fpDir = ""
+		}
+		account, err = target.updateImportedAccount(ctx, existing.ID, 0, accountConfig.Note, result.StorageState, fpDir)
 	} else {
 		account, err = target.addAccount(accountConfig, result.StorageState, directory)
 	}
@@ -842,6 +847,195 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 	}
 	admin.requests.logStage(label, "INFO", api.LogStage{Name: "账户登录", State: "completed"}, "账户登录完成", "duration", time.Since(startedAt))
 	return saved, nil
+}
+
+// VerifyAccount 复用账户已持久化的 camoufox-fingerprint.json、代理、Locale/Timezone 与 Cookie 打开官网验证页（verify-account），
+// 在页面离开验证页、定时或关闭窗口时自动回写新 Cookie 并核对验证状态，验证通过后自动恢复账户就绪
+func (admin *runtimeAdmin) VerifyAccount(ctx context.Context, accountID string, view *camoufoxnative.LiveView) (_ api.AdminAccount, err error) {
+	account, err := admin.pool.Account(accountID)
+	if err != nil {
+		return api.AdminAccount{}, accountOperationError(err)
+	}
+	verifier, ok := admin.login.(aistudio.AccountVerifyDriver)
+	if !ok {
+		return api.AdminAccount{}, fmt.Errorf("当前登录驱动不支持打开验证窗口")
+	}
+	state, loadErr := aistudio.LoadStorageState(account.StoragePath)
+	if loadErr != nil {
+		state = account.StorageState
+	}
+	if len(state.Cookies) == 0 {
+		return api.AdminAccount{}, fmt.Errorf("账户没有可用于验证的 Cookie")
+	}
+	directory, err := os.MkdirTemp("", "aistudio2api-account-verify-*")
+	if err != nil {
+		return api.AdminAccount{}, fmt.Errorf("创建隔离验证目录: %w", err)
+	}
+	defer os.RemoveAll(directory)
+	if err := camoufoxnative.PersistAccountFingerprint(account.Directory, directory); err != nil {
+		return api.AdminAccount{}, err
+	}
+	startedAt := time.Now()
+	label := account.Config.Label
+	defer func() {
+		if err != nil {
+			admin.requests.logStage(label, "ERROR", api.LogStage{Name: "账户验证", State: "failed"}, "账户验证失败", "duration", time.Since(startedAt), "error", err)
+		}
+	}()
+	admin.requests.logStage(label, "INFO", api.LogStage{Name: "账户验证", Step: 1, Steps: 2}, "等待完成账户验证")
+	api.ReportTaskStep(ctx, api.TaskStepVerify)
+	window := &windowCheck{}
+	req := admin.loginRequest(account, directory)
+	pending, err := verifier.Verify(ctx, aistudio.AccountVerifyRequest{
+		Directory:    directory,
+		StorageState: state,
+		AuthUser:     account.Config.AuthUser,
+		Proxy:        req.Proxy,
+		Locale:       req.Locale,
+		Timezone:     req.Timezone,
+		View:         view,
+		CheckVerification: func(checkCtx context.Context, updated aistudio.StorageState) (bool, error) {
+			return window.check(func() (bool, error) {
+				return admin.checkAccountVerification(checkCtx, api.LogStage{Name: "账户验证", Step: 2, Steps: 2}, label, accountID, updated)
+			})
+		},
+		OnVerifyStep: func(step string) { window.step(ctx, step) },
+	})
+	if err != nil {
+		return api.AdminAccount{}, err
+	}
+	if pending && ctx.Err() == nil {
+		reportAccountVerifyStep(ctx, "verifying")
+		if needVerify, checkErr := admin.checkAccountVerification(ctx, api.LogStage{Name: "账户验证", Step: 2, Steps: 2}, label, accountID, aistudio.StorageState{}); checkErr == nil {
+			pending = needVerify
+		}
+	}
+	target, done := admin.accountCommit()
+	current, err := target.account(accountID)
+	done()
+	if err != nil {
+		return api.AdminAccount{}, err
+	}
+	message := "账户验证完成"
+	if pending || current.VerificationRequired {
+		message = "账户验证窗口已关闭，账户仍需要验证"
+	}
+	admin.requests.logStage(label, "INFO", api.LogStage{Name: "账户验证", State: "completed"}, message, "duration", time.Since(startedAt))
+	return current, nil
+}
+
+func reportAccountVerifyStep(ctx context.Context, step string) {
+	switch step {
+	case "verifying":
+		api.ReportTaskStep(ctx, api.TaskStepVerifying)
+	case "verify":
+		api.ReportTaskStep(ctx, api.TaskStepVerify)
+	}
+}
+
+type windowCheck struct {
+	timedOut error
+}
+
+func (window *windowCheck) check(run func() (bool, error)) (bool, error) {
+	if window.timedOut != nil {
+		return true, window.timedOut
+	}
+	needVerify, err := run()
+	var timeout *aistudio.AccountVerificationTimeoutError
+	if errors.As(err, &timeout) {
+		window.timedOut = err
+	}
+	return needVerify, err
+}
+
+func (window *windowCheck) step(ctx context.Context, step string) {
+	if window.timedOut != nil && step == "verifying" {
+		return
+	}
+	reportAccountVerifyStep(ctx, step)
+}
+
+func (admin *runtimeAdmin) checkAccountVerification(checkCtx context.Context, stage api.LogStage, label string, accountID string, updated aistudio.StorageState) (bool, error) {
+	admin.requests.logStage(label, "INFO", stage, "核对账户验证状态")
+	target, done := admin.accountCommit()
+	defer done()
+	needVerify, err := target.verifyAccountNow(checkCtx, accountID, updated)
+	if err != nil && checkCtx.Err() == nil {
+		admin.requests.logStage(label, "WARN", stage, "账户验证核对失败", "error", err)
+		api.ReportTaskNote(checkCtx, err.Error())
+	} else if err == nil {
+		api.ReportTaskNote(checkCtx, "")
+	}
+	return needVerify, err
+}
+
+func (admin *runtimeAdmin) verifyAccountNow(ctx context.Context, accountID string, updated aistudio.StorageState) (bool, error) {
+	admin.cancelTransition(accountID)
+	if len(updated.Cookies) > 0 {
+		if err := admin.syncVerifiedCookies(ctx, accountID, updated); err != nil {
+			return admin.pool.VerificationRequired(accountID), err
+		}
+	}
+	admin.pool.SetTransition(accountID, aistudio.AccountSyncing, aistudio.AccountStepCatalog)
+	admin.publishRuntimeSnapshot(admin.lifecycle)
+	verifyCtx := aistudio.ContextWithRefreshSteps(ctx, func(step aistudio.AccountStep, _, _ int) {
+		if step == aistudio.AccountStepWaiting {
+			admin.requests.log("auth", "INFO", refreshStepMessages[step], "account", accountID)
+		}
+		admin.pool.SetTransition(accountID, aistudio.AccountSyncing, step)
+		admin.publishRuntimeSnapshot(admin.lifecycle)
+	})
+	err := admin.service.verifyAccount(verifyCtx, accountID)
+	admin.pool.SetTransition(accountID, "", "")
+	admin.publishRuntimeSnapshot(admin.lifecycle)
+	return admin.pool.VerificationRequired(accountID), err
+}
+
+func (admin *runtimeAdmin) syncVerifiedCookies(ctx context.Context, accountID string, updated aistudio.StorageState) error {
+	if len(updated.Cookies) == 0 {
+		return nil
+	}
+	lease, err := admin.pool.AcquireAccount(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	currentState, err := lease.CachedStorageState()
+	if err != nil {
+		return errors.Join(err, lease.Release())
+	}
+	previous := currentState.Cookies
+	if slices.Equal(previous, updated.Cookies) {
+		return lease.Release()
+	}
+	changed := signingCookiesChanged(previous, updated.Cookies)
+	err = lease.ReplaceCookies(updated.Cookies)
+	releaseErr := lease.Release()
+	if err = errors.Join(err, releaseErr); err != nil {
+		return err
+	}
+	if changed {
+		return admin.workers.Reset(accountID)
+	}
+	return nil
+}
+
+func signingCookiesChanged(previous, next []aistudio.StateCookie) bool {
+	names := []string{"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID", "__Secure-1PSID", "__Secure-3PSID"}
+	lookup := func(list []aistudio.StateCookie, name string) string {
+		for _, cookie := range list {
+			if cookie.Name == name && cookie.Domain == ".google.com" {
+				return cookie.Value
+			}
+		}
+		return ""
+	}
+	for _, name := range names {
+		if lookup(previous, name) != lookup(next, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // saveLogin 以浏览器登录得到的认证状态与指纹目录替换账户的登录状态，重建该账户的 Worker 并返回账户

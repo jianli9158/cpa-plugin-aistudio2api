@@ -194,3 +194,85 @@ func TestAdaptiveLoginDriverHTTPFallbackEmailResolution(t *testing.T) {
 		t.Fatalf("expected HTTP-resolved email, got res=%+v err=%v", res, err)
 	}
 }
+
+type stubVerifyDriver struct {
+	called  int
+	pending bool
+	err     error
+}
+
+func (s *stubVerifyDriver) Verify(_ context.Context, _ AccountVerifyRequest) (bool, error) {
+	s.called++
+	return s.pending, s.err
+}
+
+func TestAdaptiveLoginDriverVerifyUsesCamoufoxFirstAndFallsBackSafely(t *testing.T) {
+	chrome := &stubVerifyDriver{pending: false}
+	driver, err := NewAdaptiveLoginDriver(AdaptiveLoginOptions{Mode: LoginBrowserAuto})
+	if err != nil {
+		t.Fatal(err)
+	}
+	driver.chromeVerifier = chrome
+
+	var receivedDir string
+	var receivedCookies []byte
+	driver.detectCamoufox = func(camoufoxnative.DetectOptions) (camoufoxnative.LocalInstallation, bool, error) {
+		return camoufoxnative.LocalInstallation{
+			BuildInfo: camoufoxnative.BuildInfo{Path: "/opt/camoufox/camoufox", Version: camoufoxnative.BuiltinRelease},
+			Source:    "aistudio2api_desktop",
+		}, true, nil
+	}
+	driver.camoufoxVerify = func(ctx context.Context, opts camoufoxnative.VerifyOptions) (bool, error) {
+		receivedDir = opts.Directory
+		receivedCookies = opts.StorageStateJSON
+		if opts.CheckVerification != nil {
+			return opts.CheckVerification(ctx, opts.StorageStateJSON)
+		}
+		return false, nil
+	}
+
+	dir := t.TempDir()
+	var checkedCookies int
+	pending, err := driver.Verify(context.Background(), AccountVerifyRequest{
+		Directory: dir,
+		StorageState: StorageState{
+			Cookies: []StateCookie{{Name: "SAPISID", Value: "tok", Domain: ".google.com", Path: "/", Secure: true}},
+		},
+		Locale:   "ja-JP",
+		Timezone: "Asia/Tokyo",
+		CheckVerification: func(_ context.Context, st StorageState) (bool, error) {
+			checkedCookies = len(st.Cookies)
+			return false, nil
+		},
+	})
+	if err != nil || pending || chrome.called != 0 {
+		t.Fatalf("expected Camoufox verify success without Chrome fallback: pending=%v err=%v chromeCalls=%d", pending, err, chrome.called)
+	}
+	if receivedDir != dir || !strings.Contains(string(receivedCookies), "SAPISID") || checkedCookies != 1 {
+		t.Fatalf("expected fingerprint dir and cookies forwarded: dir=%q cookies=%d", receivedDir, checkedCookies)
+	}
+
+	// LaunchError in auto mode -> fallback to Chrome
+	driver.camoufoxVerify = func(context.Context, camoufoxnative.VerifyOptions) (bool, error) {
+		return true, &camoufoxnative.LaunchError{Err: errors.New("broken binary")}
+	}
+	pending, err = driver.Verify(context.Background(), AccountVerifyRequest{
+		Directory:    dir,
+		StorageState: StorageState{Cookies: []StateCookie{{Name: "SAPISID", Value: "tok", Domain: ".google.com", Path: "/"}}},
+	})
+	if err != nil || pending || chrome.called != 1 {
+		t.Fatalf("expected Chrome fallback on LaunchError: pending=%v err=%v chromeCalls=%d", pending, err, chrome.called)
+	}
+
+	// ErrNoDisplay in auto mode -> NO Chrome fallback
+	driver.camoufoxVerify = func(context.Context, camoufoxnative.VerifyOptions) (bool, error) {
+		return true, camoufoxnative.ErrNoDisplay
+	}
+	_, err = driver.Verify(context.Background(), AccountVerifyRequest{
+		Directory:    dir,
+		StorageState: StorageState{Cookies: []StateCookie{{Name: "SAPISID", Value: "tok", Domain: ".google.com", Path: "/"}}},
+	})
+	if !errors.Is(err, camoufoxnative.ErrNoDisplay) || chrome.called != 1 {
+		t.Fatalf("expected ErrNoDisplay without Chrome fallback: err=%v chromeCalls=%d", err, chrome.called)
+	}
+}

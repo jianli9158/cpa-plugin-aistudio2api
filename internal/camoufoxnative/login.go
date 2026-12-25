@@ -42,6 +42,26 @@ type LoginResult struct {
 	CamoufoxVersion  string
 }
 
+// VerifyOptions 定义在同指纹隔离 Camoufox 中加载已有账户 Cookie 并打开官网验证页的环境与核对回调
+type VerifyOptions struct {
+	ExecutablePath    string
+	Build             BuildInfo
+	Directory         string
+	StorageStateJSON  []byte
+	AuthUser          int
+	Locale            string
+	Timezone          string
+	Proxy             string
+	ProxyBypass       string
+	Timeout           time.Duration
+	Log               io.Writer
+	CheckVerification func(context.Context, []byte) (bool, error)
+	OnVerifyStep      func(string)
+	PollInterval      time.Duration
+}
+
+const defaultVerifyPollInterval = 10 * time.Second
+
 type storageState struct {
 	Cookies []storageCookie `json:"cookies"`
 	Origins []storageOrigin `json:"origins,omitempty"`
@@ -178,7 +198,7 @@ func Login(ctx context.Context, options LoginOptions) (result LoginResult, err e
 	}
 	options.ExecutablePath = build.Path
 
-	session, err := startLoginSession(loginCtx, options, build)
+	session, err := startLoginSession(loginCtx, options, build, storageState{}, aiStudioOrigin+"/prompts/new_chat")
 	if err != nil {
 		if exited := loginBrowserExit(err); exited != nil {
 			return LoginResult{}, &LaunchError{Err: exited}
@@ -237,7 +257,194 @@ func Login(ctx context.Context, options LoginOptions) (result LoginResult, err e
 	return result, nil
 }
 
-func startLoginSession(ctx context.Context, options LoginOptions, build BuildInfo) (*loginSession, error) {
+// Verify 使用同一份持久化账户指纹启动隔离 Camoufox，预先注入该账户的 Cookie 与 localStorage，
+// 直接打开官网验证页（verify-account）并监听页面跳转与定时核对，直至验证通过或用户关闭窗口；
+// 返回结束时账户是否仍需要验证
+func Verify(ctx context.Context, options VerifyOptions) (bool, error) {
+	if !HasDisplay() {
+		return true, ErrNoDisplay
+	}
+	var state storageState
+	if err := json.Unmarshal(options.StorageStateJSON, &state); err != nil {
+		return true, fmt.Errorf("解析账户 storage state: %w", err)
+	}
+	if len(state.Cookies) == 0 {
+		return true, errors.New("账户没有可用于验证的 Cookie")
+	}
+	timeout := options.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Minute
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	build := options.Build
+	if build.Path == "" {
+		inspected, inspectErr := InspectBuild(options.ExecutablePath)
+		if inspectErr != nil {
+			return true, &LaunchError{Err: inspectErr}
+		}
+		build = inspected
+	}
+	loginOpts := LoginOptions{
+		ExecutablePath: build.Path,
+		Build:          build,
+		Directory:      options.Directory,
+		Locale:         options.Locale,
+		Timezone:       options.Timezone,
+		Proxy:          options.Proxy,
+		ProxyBypass:    options.ProxyBypass,
+		Timeout:        timeout,
+		Log:            options.Log,
+	}
+	session, err := startLoginSession(verifyCtx, loginOpts, build, state, VerificationURLForAuthUser(options.AuthUser))
+	if err != nil {
+		if exited := loginBrowserExit(err); exited != nil {
+			return true, &LaunchError{Err: exited}
+		}
+		return true, err
+	}
+	defer func() { _ = session.Close() }()
+
+	origins := make(map[string]storageOrigin, len(state.Origins))
+	for _, origin := range state.Origins {
+		if origin.Origin != "" {
+			origins[origin.Origin] = origin
+		}
+	}
+	pending, _, verifyErr := session.waitVerification(verifyCtx, origins, options.CheckVerification, options.OnVerifyStep, options.PollInterval)
+	if verifyErr != nil && (loginBrowserExit(verifyErr) != nil || verifyCtx.Err() != nil) {
+		return true, nil
+	}
+	return pending, verifyErr
+}
+
+// VerificationURLForAuthUser 返回按会话 authUser 构造的 AI Studio 验证页地址
+func VerificationURLForAuthUser(authUser int) string {
+	if authUser > 0 {
+		return fmt.Sprintf("%s/u/%d/verify-account", aiStudioOrigin, authUser)
+	}
+	return AccountVerificationURL
+}
+
+func isVerificationPageURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(parsed.Hostname(), "aistudio.google.com") {
+		return false
+	}
+	cleanPath := strings.TrimSuffix(parsed.Path, "/")
+	return cleanPath == "/verify-account" || strings.HasSuffix(cleanPath, "/verify-account")
+}
+
+func isAIStudioAppURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(parsed.Hostname(), "aistudio.google.com") {
+		return false
+	}
+	return !isVerificationPageURL(raw)
+}
+
+func reportVerifyStep(report func(string), step string) {
+	if report != nil {
+		report(step)
+	}
+}
+
+func (session *loginSession) waitVerification(
+	ctx context.Context,
+	origins map[string]storageOrigin,
+	check func(context.Context, []byte) (bool, error),
+	onStep func(string),
+	pollInterval time.Duration,
+) (bool, []byte, error) {
+	if pollInterval <= 0 {
+		pollInterval = defaultVerifyPollInterval
+	}
+	reportVerifyStep(onStep, "verify")
+	var latest []byte
+	sawVerifyPage := false
+	checkedAppPage := false
+	lastCheck := time.Now()
+	for {
+		if ctx.Err() != nil {
+			return true, latest, nil
+		}
+		pageURL, evalErr := session.client.evaluateString(ctx, session.contextID, "location.href")
+		if evalErr != nil {
+			if loginBrowserExit(evalErr) != nil || ctx.Err() != nil {
+				return true, latest, nil
+			}
+			if !retryablePageEvaluation(evalErr) {
+				return true, latest, fmt.Errorf("读取账户验证页面: %w", evalErr)
+			}
+			if waitContext(ctx, 300*time.Millisecond) != nil {
+				return true, latest, nil
+			}
+			continue
+		}
+		session.captureCurrentOriginStorage(ctx, pageURL, origins)
+		if isVerificationPageURL(pageURL) {
+			sawVerifyPage = true
+			checkedAppPage = false
+		}
+		leftVerify := isAIStudioAppURL(pageURL) && (sawVerifyPage || !checkedAppPage)
+		due := time.Since(lastCheck) >= pollInterval
+		if check != nil && (leftVerify || due) {
+			if exported, exportErr := session.exportStorageState(ctx, origins); exportErr == nil {
+				if raw, marshalErr := json.Marshal(exported); marshalErr == nil {
+					latest = raw
+				}
+			} else if loginBrowserExit(exportErr) != nil || ctx.Err() != nil {
+				return true, latest, nil
+			}
+			reportVerifyStep(onStep, "verifying")
+			needVerify, checkErr := check(ctx, latest)
+			lastCheck = time.Now()
+			if checkErr == nil && !needVerify {
+				return false, latest, nil
+			}
+			if ctx.Err() != nil {
+				return true, latest, nil
+			}
+			if leftVerify {
+				sawVerifyPage = false
+				checkedAppPage = true
+			}
+			reportVerifyStep(onStep, "verify")
+		}
+		if waitContext(ctx, 300*time.Millisecond) != nil {
+			return true, latest, nil
+		}
+	}
+}
+
+func (session *loginSession) captureCurrentOriginStorage(ctx context.Context, pageURL string, origins map[string]storageOrigin) {
+	parsed, err := url.Parse(pageURL)
+	if err != nil || parsed.Scheme != "https" || !isGoogleHost(parsed.Hostname()) {
+		return
+	}
+	raw, err := session.client.evaluateString(ctx, session.contextID, `(() => {
+  try {
+    return JSON.stringify(Object.keys(localStorage).sort().map(name => ({name, value: localStorage.getItem(name) || ''})));
+  } catch {
+    return '[]';
+  }
+})()`)
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return
+	}
+	var items []localStorageItem
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return
+	}
+	origin := parsed.Scheme + "://" + parsed.Host
+	origins[origin] = storageOrigin{Origin: origin, LocalStorage: items}
+}
+
+func startLoginSession(ctx context.Context, options LoginOptions, build BuildInfo, state storageState, startURL string) (*loginSession, error) {
+	if startURL == "" {
+		startURL = aiStudioOrigin + "/prompts/new_chat"
+	}
 	fingerprintPath := filepath.Join(options.Directory, "storage-state.json")
 	fingerprint, err := loadAccountCamoufoxConfig(fingerprintPath, camoufoxFirefoxMajor, options.Locale, options.Timezone)
 	if err != nil {
@@ -262,7 +469,7 @@ func startLoginSession(ctx context.Context, options LoginOptions, build BuildInf
 		return nil, err
 	}
 
-	session, err := attachLoginSession(ctx, endpoint, process, aiStudioOrigin+"/prompts/new_chat")
+	session, err := attachLoginSessionWithState(ctx, endpoint, process, state, startURL)
 	if err != nil {
 		_ = process.Close()
 		var launchErr *LaunchError
@@ -276,6 +483,10 @@ func startLoginSession(ctx context.Context, options LoginOptions, build BuildInf
 
 // attachLoginSession 连接到已监听 WebDriver BiDi 的端点，初始化会话、订阅事件并导航到目标页
 func attachLoginSession(ctx context.Context, endpoint string, process *browserProcess, startURL string) (*loginSession, error) {
+	return attachLoginSessionWithState(ctx, endpoint, process, storageState{}, startURL)
+}
+
+func attachLoginSessionWithState(ctx context.Context, endpoint string, process *browserProcess, state storageState, startURL string) (*loginSession, error) {
 	session := &loginSession{process: process}
 	failed := true
 	defer func() {
@@ -309,6 +520,16 @@ func attachLoginSession(ctx context.Context, endpoint string, process *browserPr
 	session.contextID, _ = root["context"].(string)
 	if session.contextID == "" {
 		return nil, errors.New("Camoufox BiDi 初始 tab 无效")
+	}
+	if len(state.Origins) != 0 {
+		if err := session.client.installLocalStorage(ctx, session.contextID, state.Origins); err != nil {
+			return nil, err
+		}
+	}
+	if len(state.Cookies) != 0 {
+		if err := session.client.installCookies(ctx, state.Cookies); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := session.client.command(ctx, "session.subscribe", map[string]any{
 		"events":   []string{"network.responseCompleted", "browsingContext.navigationStarted"},
