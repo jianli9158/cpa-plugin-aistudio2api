@@ -1817,3 +1817,130 @@ func TestModelGroupsAndV042ConfigOptions(t *testing.T) {
 		t.Fatalf("expected /v1beta/interactions/{id}/auth_tokens to be mounted, got generic 404")
 	}
 }
+
+func TestCamoufoxLoginBrowserDetectionStatusAndHotReload(t *testing.T) {
+	t.Setenv("AISTUDIO2API_NO_AUTO_BROWSER", "1")
+	t.Setenv("CAMOUFOX_PATH", "")
+	t.Setenv("AISTUDIO2API_CAMOUFOX_PATH", "")
+	t.Setenv("CAMOUFOX_INSTALL_DIR", "")
+	t.Setenv("PLAYWRIGHT_BROWSERS_PATH", "")
+
+	tmpDir := t.TempDir()
+	// Create a valid mock local Camoufox installation in a temp folder
+	foxRoot := filepath.Join(tmpDir, "local-camoufox")
+	var exePath, resDir string
+	switch runtime.GOOS {
+	case "darwin":
+		exePath = filepath.Join(foxRoot, "Camoufox.app", "Contents", "MacOS", "camoufox")
+		resDir = filepath.Join(foxRoot, "Camoufox.app", "Contents", "Resources")
+	case "windows":
+		exePath = filepath.Join(foxRoot, "camoufox.exe")
+		resDir = foxRoot
+	default:
+		exePath = filepath.Join(foxRoot, "camoufox-bin")
+		resDir = foxRoot
+	}
+	if err := os.MkdirAll(filepath.Dir(exePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(resDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exePath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resDir, "application.ini"), []byte("[App]\nName=Camoufox\nVersion=159.0-beta.44-stealth.2\nBuildID=20261201\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := []byte(
+		"data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\n" +
+			"waa_backend: spidermonkey\n" +
+			"login_browser: auto\n" +
+			"camoufox_path: \"" + filepath.ToSlash(foxRoot) + "\"\n" +
+			"auto_start: false\n" +
+			"sync_auth_files: false\n",
+	)
+	p := cpa.NewPlugin(nil)
+	t.Cleanup(func() { _, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil) })
+
+	regReq, _ := json.Marshal(map[string]any{"config_yaml": raw, "schema_version": pluginabi.SchemaVersion})
+	regRes, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq)
+	if err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+	rawReg, _ := json.Marshal(regRes)
+	var parsedReg struct {
+		Metadata pluginapi.Metadata `json:"metadata"`
+	}
+	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
+		t.Fatalf("decode registration: %v", err)
+	}
+	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
+	for _, f := range parsedReg.Metadata.ConfigFields {
+		fields[f.Name] = true
+	}
+	for _, required := range []string{"login_browser", "camoufox_path"} {
+		if !fields[required] {
+			t.Fatalf("expected ConfigField %q in plugin registration", required)
+		}
+	}
+
+	// /v0/management/aistudio2api/status reports Camoufox active
+	statusReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/management/aistudio2api/status",
+	})
+	statusRaw, err := p.HandleMethod(pluginabi.MethodManagementHandle, statusReq)
+	if err != nil {
+		t.Fatalf("status request failed: %v", err)
+	}
+	statusResp := statusRaw.(pluginapi.ManagementResponse)
+	var statusBody map[string]any
+	if err := json.Unmarshal(statusResp.Body, &statusBody); err != nil {
+		t.Fatalf("decode status json: %v", err)
+	}
+	if statusBody["active_login_browser"] != "camoufox" || statusBody["camoufox_available"] != true || statusBody["camoufox_version"] != "159.0-beta.44-stealth.2" {
+		t.Fatalf("expected camoufox active in status, got %+v", statusBody)
+	}
+
+	// auth.login.start metadata reports Camoufox active even when AISTUDIO2API_NO_AUTO_BROWSER=1
+	startReq, _ := json.Marshal(map[string]any{"provider": "aistudio2api", "base_url": "http://127.0.0.1:8317"})
+	startRes, err := p.HandleMethod(pluginabi.MethodAuthLoginStart, startReq)
+	if err != nil {
+		t.Fatalf("auth.login.start failed: %v", err)
+	}
+	startResp := startRes.(pluginapi.AuthLoginStartResponse)
+	if startResp.Metadata["active_login_browser"] != "camoufox" || startResp.Metadata["camoufox_available"] != true {
+		t.Fatalf("expected camoufox metadata in auth.login.start, got %+v", startResp.Metadata)
+	}
+
+	// Live reload switching login_browser to chrome updates status immediately without restart
+	reloadYAML := []byte(
+		"data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\n" +
+			"waa_backend: spidermonkey\n" +
+			"login_browser: chrome\n" +
+			"camoufox_path: \"" + filepath.ToSlash(foxRoot) + "\"\n" +
+			"auto_start: false\n" +
+			"sync_auth_files: false\n",
+	)
+	reloadReq, _ := json.Marshal(map[string]any{"config_yaml": reloadYAML})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, reloadReq); err != nil {
+		t.Fatalf("plugin.reconfigure failed: %v", err)
+	}
+	statusRaw2, err := p.HandleMethod(pluginabi.MethodManagementHandle, statusReq)
+	if err != nil {
+		t.Fatalf("status request after reload failed: %v", err)
+	}
+	statusResp2 := statusRaw2.(pluginapi.ManagementResponse)
+	var statusBody2 map[string]any
+	if err := json.Unmarshal(statusResp2.Body, &statusBody2); err != nil {
+		t.Fatalf("decode status json after reload: %v", err)
+	}
+	if statusBody2["login_browser_mode"] != "chrome" {
+		t.Fatalf("expected login_browser_mode=chrome after reload, got %+v", statusBody2)
+	}
+	if statusBody2["active_login_browser"] == "camoufox" {
+		t.Fatalf("active_login_browser must not be camoufox when login_browser=chrome, got %+v", statusBody2)
+	}
+}

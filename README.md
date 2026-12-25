@@ -126,6 +126,8 @@ plugins:
 | 配置项 | 类型 | 默认值 | 说明 |
 | :--- | :---: | :---: | :--- |
 | `waa_backend` | `enum` | `"spidermonkey"` | BotGuard WAA 运行时后端（固定为进程内 `"spidermonkey"` 引擎，无需外部浏览器） |
+| `login_browser` | `enum` | `"auto"` | 隔离登录浏览器策略：`auto` 优先只读识别本机已安装的 Camoufox 做每账户独立指纹隔离（与 SpiderMonkey 运行时共享 `camoufox-fingerprint.json`），未检测到或启动失败时自动回退 Chrome；`camoufox` 强制使用本机 Camoufox；`chrome` 直接使用 Chrome（绝不自动下载任何浏览器） |
+| `camoufox_path` | `string` | `""` | 可选：手动指定本机已安装的 Camoufox 可执行文件、安装目录或 macOS `.app` 路径（留空时自动扫描环境变量、应用目录、Python/Playwright 缓存与 `PATH`） |
 | `data_dir` | `string` | `"~/.aistudio2api"` | 插件内部账户状态、WAA 缓存与模型目录存储路径（独立于 `~/.cli-proxy-api` 以避免内部 JSON 被宿主误扫） |
 | `proxy` | `string` | `""` | 访问 Google AI Studio 的上游代理（支持 `http://`、`https://`、`socks5://`） |
 | `warm_workers` | `int` | `2` | 常驻预热的 WAA Worker 数量 |

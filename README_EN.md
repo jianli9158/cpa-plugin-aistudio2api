@@ -126,6 +126,8 @@ plugins:
 | Field | Type | Default | Description |
 | :--- | :---: | :---: | :--- |
 | `waa_backend` | `enum` | `"spidermonkey"` | BotGuard WAA runtime engine (in-process `"spidermonkey"` VM, no external browser needed) |
+| `login_browser` | `enum` | `"auto"` | Isolated login browser policy: `auto` detects a locally installed Camoufox first for per-account fingerprint isolation (sharing `camoufox-fingerprint.json` with the SpiderMonkey runtime) and falls back to Chrome if Camoufox is missing or fails to launch; `camoufox` requires local Camoufox; `chrome` forces local Chrome (never downloads external browsers) |
+| `camoufox_path` | `string` | `""` | Optional explicit path to a locally installed Camoufox executable, directory, or macOS `.app` bundle (auto-detected from env vars, OS app dirs, Python/Playwright caches, and `PATH` when empty) |
 | `data_dir` | `string` | `"~/.aistudio2api"` | Directory storing internal account state, WAA cache, and model catalogs (kept outside `~/.cli-proxy-api` so internal JSON files are not scanned as credentials) |
 | `proxy` | `string` | `""` | Optional upstream proxy URL (`http://`, `https://`, `socks5://`) for Google AI Studio traffic |
 | `warm_workers` | `int` | `2` | Number of pre-warmed WAA workers |

@@ -221,13 +221,20 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 		rt.Manager.overrides.proxy = &proxy
 	}
 	cur := rt.Manager.current
+	var adaptiveLogin *aistudio.AdaptiveLoginDriver
 	if cur != nil {
 		cur.config = cfg
 		if ra, ok := cur.admin.(*runtimeAdmin); ok && ra != nil {
 			ra.config = cfg
+			if drv, ok := ra.login.(*aistudio.AdaptiveLoginDriver); ok {
+				adaptiveLogin = drv
+			}
 		}
 	}
 	rt.Manager.mu.Unlock()
+	if adaptiveLogin != nil {
+		adaptiveLogin.UpdateConfig(cfg.LoginBrowser, cfg.CamoufoxPath, camoufoxSearchDirsForConfig(cfg))
+	}
 	if cur == nil || cur.service == nil {
 		return
 	}
@@ -342,6 +349,25 @@ func (rt *PluginRuntime) RecentLogsLimited(limit int) []api.AdminLog {
 		logs = logs[len(logs)-limit:]
 	}
 	return append([]api.AdminLog(nil), logs...)
+}
+
+// LoginBrowserStatus returns the active login browser strategy and detected local Camoufox / Chrome capabilities.
+func (rt *PluginRuntime) LoginBrowserStatus(useCache bool) aistudio.LoginBrowserStatus {
+	if rt != nil && rt.Manager != nil {
+		rt.Manager.mu.RLock()
+		cur := rt.Manager.current
+		cfg := rt.Config
+		rt.Manager.mu.RUnlock()
+		if cur != nil {
+			if ra, ok := cur.admin.(*runtimeAdmin); ok && ra != nil {
+				if drv, ok := ra.login.(*aistudio.AdaptiveLoginDriver); ok && drv != nil {
+					return drv.Status(useCache)
+				}
+			}
+		}
+		return aistudio.ResolveLoginBrowserStatus(cfg.LoginBrowser, cfg.CamoufoxPath, camoufoxSearchDirsForConfig(cfg), useCache)
+	}
+	return aistudio.ResolveLoginBrowserStatus(config.LoginBrowserAuto, "", nil, useCache)
 }
 
 // SetLogHook installs or clears a callback receiving runtime log entries in place of raw stderr slog output.

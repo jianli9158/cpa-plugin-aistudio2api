@@ -1,0 +1,778 @@
+package camoufoxnative
+
+import (
+	"archive/zip"
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// BuiltinRelease 是与内置 SpiderMonkey 159 指纹对齐的参考 Camoufox 版本标签
+	BuiltinRelease = "159.0-beta.44-stealth.2"
+
+	LoginBrowserAuto     = "auto"
+	LoginBrowserCamoufox = "camoufox"
+	LoginBrowserChrome   = "chrome"
+)
+
+// BuildInfo 描述本机检测到的 Camoufox 可执行文件版本、字体包与能力信息（只读探测，不触发任何下载）
+type BuildInfo struct {
+	Path            string `json:"path"`
+	Version         string `json:"version"`
+	BuildID         string `json:"build_id,omitempty"`
+	FirefoxMajor    int    `json:"firefox_major"`
+	Builtin         bool   `json:"builtin"`
+	SameMajor       bool   `json:"same_major"`
+	BiDiStealth     bool   `json:"bidi_stealth"`
+	HasWindowsFonts bool   `json:"has_windows_fonts"`
+	Warning         string `json:"warning,omitempty"`
+}
+
+// LocalInstallation 是本机发现的一个可用 Camoufox 安装项
+type LocalInstallation struct {
+	BuildInfo
+	Dir    string `json:"dir"`
+	Source string `json:"source"`
+}
+
+// LocalCatalog 汇总本机扫描到的所有 Camoufox 安装
+type LocalCatalog struct {
+	BuiltinVersion string              `json:"builtin_version"`
+	FirefoxMajor   int                 `json:"firefox_major"`
+	Installations  []LocalInstallation `json:"installations"`
+	ExplicitError  string              `json:"explicit_error,omitempty"`
+}
+
+// DetectOptions 控制本地 Camoufox 只读扫描路径
+type DetectOptions struct {
+	// ExplicitPath 来自插件配置 camoufox_path（文件、安装目录或 macOS .app）
+	ExplicitPath string
+	// ExtraDirs 附加扫描目录（如插件 data_dir 下的 camoufox / runtime/camoufox）
+	ExtraDirs []string
+}
+
+// HasDisplay 判断当前宿主机是否具备可见图形桌面环境（Linux 需 DISPLAY 或 WAYLAND_DISPLAY）
+func HasDisplay() bool {
+	return runtime.GOOS != "linux" || os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
+}
+
+// NormalizeReleaseVersion 去掉版本标签空白与前导 v，返回裸版本号
+func NormalizeReleaseVersion(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	return strings.TrimPrefix(strings.TrimPrefix(trimmed, "v"), "V")
+}
+
+// ParseFirefoxMajor 从 Camoufox 版本号前缀解析 Firefox 主版本号
+func ParseFirefoxMajor(version string) (int, bool) {
+	bare := NormalizeReleaseVersion(version)
+	if bare == "" {
+		return 0, false
+	}
+	end := 0
+	for end < len(bare) && bare[end] >= '0' && bare[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	major, err := strconv.Atoi(bare[:end])
+	if err != nil || major <= 0 {
+		return 0, false
+	}
+	return major, true
+}
+
+// ValidateExecutablePath 校验显式或自动探测到的 Camoufox 路径（支持可执行文件、安装目录或 macOS .app）
+func ValidateExecutablePath(raw string) (string, BuildInfo, error) {
+	return validateExecutablePathForOS(raw, runtime.GOOS, true)
+}
+
+func validateExecutablePathForOS(raw string, hostOS string, allowAnyName bool) (string, BuildInfo, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", BuildInfo{}, errors.New("Camoufox 路径为空")
+	}
+	if strings.HasPrefix(trimmed, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			trimmed = filepath.Join(home, trimmed[2:])
+		}
+	}
+	absolute, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", BuildInfo{}, fmt.Errorf("解析 Camoufox 路径: %w", err)
+	}
+	info, err := os.Stat(absolute)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", BuildInfo{}, fmt.Errorf("Camoufox 路径不存在: %s", absolute)
+		}
+		return "", BuildInfo{}, fmt.Errorf("读取 Camoufox 路径: %w", err)
+	}
+	executable := absolute
+	if info.IsDir() {
+		resolved, resolveErr := resolveExecutableInDir(absolute, hostOS)
+		if resolveErr != nil {
+			return "", BuildInfo{}, resolveErr
+		}
+		executable = resolved
+	}
+	build, err := inspectBuild(executable, hostOS, allowAnyName)
+	if err != nil {
+		return "", BuildInfo{}, err
+	}
+	return executable, build, nil
+}
+
+func resolveExecutableInDir(dir string, hostOS string) (string, error) {
+	var candidates []string
+	switch hostOS {
+	case "windows":
+		candidates = []string{
+			filepath.Join(dir, "camoufox.exe"),
+		}
+	case "linux":
+		candidates = []string{
+			filepath.Join(dir, "camoufox-bin"),
+			filepath.Join(dir, "camoufox"),
+		}
+	case "darwin":
+		candidates = []string{
+			filepath.Join(dir, "Camoufox.app", "Contents", "MacOS", "camoufox"),
+			filepath.Join(dir, "Contents", "MacOS", "camoufox"),
+			filepath.Join(dir, "camoufox"),
+		}
+	default:
+		return "", fmt.Errorf("Camoufox 不支持 %s", hostOS)
+	}
+	for _, candidate := range candidates {
+		info, err := os.Stat(candidate)
+		if err == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("目录 %s 中未找到 Camoufox 可执行文件", dir)
+}
+
+// IsCamoufoxExecutableName 判断文件名是否为各平台 Camoufox 可执行文件
+func IsCamoufoxExecutableName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "camoufox.exe", "camoufox-bin", "camoufox":
+		return true
+	default:
+		return false
+	}
+}
+
+// InspectBuild 读取已安装 Camoufox 可执行文件的版本与能力元数据
+func InspectBuild(executable string) (BuildInfo, error) {
+	return inspectBuild(executable, runtime.GOOS, true)
+}
+
+func inspectBuild(executable string, hostOS string, allowAnyName bool) (BuildInfo, error) {
+	absolute, err := filepath.Abs(executable)
+	if err != nil {
+		return BuildInfo{}, fmt.Errorf("解析 Camoufox 路径: %w", err)
+	}
+	info, err := os.Stat(absolute)
+	if err != nil {
+		return BuildInfo{}, fmt.Errorf("读取 Camoufox 可执行文件: %w", err)
+	}
+	if info.IsDir() {
+		return BuildInfo{}, errors.New("Camoufox 路径是目录")
+	}
+	if hostOS != "windows" && info.Mode()&0o111 == 0 {
+		return BuildInfo{}, fmt.Errorf("Camoufox 文件缺少可执行权限: %s", absolute)
+	}
+	if !allowAnyName && !IsCamoufoxExecutableName(filepath.Base(absolute)) {
+		return BuildInfo{}, fmt.Errorf("不是 Camoufox 可执行文件: %s", filepath.Base(absolute))
+	}
+	appName, version, buildID, err := readApplicationINI(absolute)
+	if err != nil {
+		return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%w）", err)
+	}
+	if !allowAnyName && !IsCamoufoxExecutableName(filepath.Base(absolute)) && !strings.EqualFold(appName, "camoufox") {
+		return BuildInfo{}, fmt.Errorf("application.ini 非 Camoufox (%s)", appName)
+	}
+	bare := NormalizeReleaseVersion(version)
+	major, _ := ParseFirefoxMajor(bare)
+	bidiStealth, _ := hasBiDiStealthInOmni(omniJarPath(absolute, hostOS))
+	hasWinFonts := hasWindowsFontsForExecutable(absolute, hostOS)
+
+	build := BuildInfo{
+		Path:            absolute,
+		Version:         bare,
+		BuildID:         buildID,
+		FirefoxMajor:    major,
+		Builtin:         bare == BuiltinRelease,
+		SameMajor:       major == camoufoxFirefoxMajor,
+		BiDiStealth:     bidiStealth,
+		HasWindowsFonts: hasWinFonts,
+		Warning:         buildCompatibilityWarning(bare, major, hasWinFonts, hostOS),
+	}
+	return build, nil
+}
+
+func buildCompatibilityWarning(version string, major int, hasWinFonts bool, hostOS string) string {
+	var parts []string
+	if major > 0 && major != camoufoxFirefoxMajor {
+		parts = append(parts, fmt.Sprintf("检测到本机 Camoufox %s（Firefox %d），与内置 SpiderMonkey %d 主版本不同；登录期已自动对齐 UA", version, major, camoufoxFirefoxMajor))
+	}
+	if hostOS != "windows" && !hasWinFonts {
+		parts = append(parts, "未检测到随包 Windows 字体分包，登录窗口将跳过 Windows 字体强制列表以保证页面正常渲染")
+	}
+	return strings.Join(parts, "；")
+}
+
+func readApplicationINI(executable string) (appName string, version string, buildID string, err error) {
+	directory := filepath.Dir(executable)
+	for _, candidate := range []string{
+		filepath.Join(directory, "application.ini"),
+		filepath.Join(filepath.Dir(directory), "Resources", "application.ini"),
+	} {
+		data, readErr := os.ReadFile(candidate)
+		if errors.Is(readErr, os.ErrNotExist) {
+			continue
+		}
+		if readErr != nil {
+			return "", "", "", fmt.Errorf("读取 application.ini: %w", readErr)
+		}
+		var section string
+		scanner := bufio.NewScanner(bytes.NewReader(data))
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+				section = line
+				continue
+			}
+			if section != "" && section != "[App]" {
+				continue
+			}
+			if key, val, ok := strings.Cut(line, "="); ok {
+				switch strings.TrimSpace(key) {
+				case "Name":
+					appName = strings.TrimSpace(val)
+				case "Version":
+					version = strings.TrimSpace(val)
+				case "BuildID":
+					buildID = strings.TrimSpace(val)
+				}
+			}
+		}
+		if version != "" {
+			return appName, version, buildID, nil
+		}
+	}
+	return "", "", "", errors.New("缺少 application.ini 版本信息")
+}
+
+func omniJarPath(executable string, hostOS string) string {
+	dir := filepath.Dir(executable)
+	if hostOS == "darwin" {
+		return filepath.Join(filepath.Dir(dir), "Resources", "omni.ja")
+	}
+	return filepath.Join(dir, "omni.ja")
+}
+
+var omniStealthCache struct {
+	mu    sync.Mutex
+	items map[string]cachedOmniResult
+}
+
+type cachedOmniResult struct {
+	size    int64
+	modTime int64
+	stealth bool
+}
+
+func hasBiDiStealthInOmni(omniPath string) (bool, bool) {
+	info, err := os.Stat(omniPath)
+	if err != nil || info.IsDir() {
+		return false, false
+	}
+	mod := info.ModTime().UnixNano()
+	omniStealthCache.mu.Lock()
+	if cached, ok := omniStealthCache.items[omniPath]; ok && cached.size == info.Size() && cached.modTime == mod {
+		omniStealthCache.mu.Unlock()
+		return cached.stealth, true
+	}
+	omniStealthCache.mu.Unlock()
+
+	zr, err := zip.OpenReader(omniPath)
+	if err != nil {
+		return false, false
+	}
+	defer zr.Close()
+	stealth := false
+	for _, entry := range zr.File {
+		if entry.Name != "chrome/remote/content/shared/Realm.sys.mjs" {
+			continue
+		}
+		rc, openErr := entry.Open()
+		if openErr != nil {
+			return false, false
+		}
+		data, readErr := io.ReadAll(io.LimitReader(rc, 2<<20))
+		_ = rc.Close()
+		if readErr != nil {
+			return false, false
+		}
+		stealth = bytes.Contains(data, []byte("invisibleToContent"))
+		break
+	}
+	omniStealthCache.mu.Lock()
+	if omniStealthCache.items == nil {
+		omniStealthCache.items = make(map[string]cachedOmniResult)
+	}
+	omniStealthCache.items[omniPath] = cachedOmniResult{size: info.Size(), modTime: mod, stealth: stealth}
+	omniStealthCache.mu.Unlock()
+	return stealth, true
+}
+
+func hasWindowsFontsForExecutable(executable string, hostOS string) bool {
+	switch hostOS {
+	case "windows":
+		return true
+	case "linux":
+		dir := filepath.Dir(executable)
+		if _, err := os.Stat(filepath.Join(dir, "fontconfig", "windows", "fonts.conf")); err != nil {
+			return false
+		}
+		if _, err := os.Stat(filepath.Join(dir, "fonts", "groups.json")); err == nil {
+			return true
+		}
+		entries, err := os.ReadDir(filepath.Join(dir, "fonts", "windows"))
+		return err == nil && len(entries) > 0
+	case "darwin":
+		fontsDir := filepath.Join(filepath.Dir(filepath.Dir(executable)), "Resources", "fonts")
+		if _, err := os.Stat(filepath.Join(fontsDir, "TwemojiMozilla.ttf")); err != nil {
+			return false
+		}
+		entries, err := os.ReadDir(fontsDir)
+		return err == nil && len(entries) >= 2
+	default:
+		return false
+	}
+}
+
+const detectCacheTTL = 5 * time.Second
+
+var detectCache struct {
+	mu      sync.Mutex
+	key     string
+	expires time.Time
+	catalog LocalCatalog
+}
+
+// InvalidateDetectionCache 清空本地 Camoufox 探测缓存（配置变更或手动刷新状态时调用）
+func InvalidateDetectionCache() {
+	detectCache.mu.Lock()
+	detectCache.key = ""
+	detectCache.expires = time.Time{}
+	detectCache.catalog = LocalCatalog{}
+	detectCache.mu.Unlock()
+}
+
+func detectCacheKey(opts DetectOptions, hostOS string) string {
+	var b strings.Builder
+	b.WriteString(hostOS)
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(opts.ExplicitPath))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(os.Getenv("CAMOUFOX_PATH")))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(os.Getenv("AISTUDIO2API_CAMOUFOX_PATH")))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(os.Getenv("CAMOUFOX_INSTALL_DIR")))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(os.Getenv("PLAYWRIGHT_BROWSERS_PATH")))
+	for _, d := range opts.ExtraDirs {
+		b.WriteByte('|')
+		b.WriteString(strings.TrimSpace(d))
+	}
+	return b.String()
+}
+
+// DetectLocalInstallations 只读扫描本机已安装的 Camoufox（不走缓存），并按优先级与版本匹配度排序
+func DetectLocalInstallations(opts DetectOptions) LocalCatalog {
+	return detectLocalInstallationsForOS(opts, runtime.GOOS)
+}
+
+// DetectLocalInstallationsCached 带短 TTL 缓存的只读探测，供 /status 轮询避免高频 stat/zip 扫描
+func DetectLocalInstallationsCached(opts DetectOptions) LocalCatalog {
+	key := detectCacheKey(opts, runtime.GOOS)
+	now := time.Now()
+	detectCache.mu.Lock()
+	if detectCache.key == key && now.Before(detectCache.expires) {
+		cached := detectCache.catalog
+		cached.Installations = slices.Clone(cached.Installations)
+		detectCache.mu.Unlock()
+		return cached
+	}
+	detectCache.mu.Unlock()
+
+	fresh := detectLocalInstallationsForOS(opts, runtime.GOOS)
+	detectCache.mu.Lock()
+	detectCache.key = key
+	detectCache.expires = time.Now().Add(detectCacheTTL)
+	detectCache.catalog = fresh
+	detectCache.catalog.Installations = slices.Clone(fresh.Installations)
+	detectCache.mu.Unlock()
+	return fresh
+}
+
+// FindBestLocal 返回当前最适合用于隔离登录的本地 Camoufox 安装；显式配置路径无效时同时返回明确错误
+func FindBestLocal(opts DetectOptions) (LocalInstallation, bool, error) {
+	catalog := DetectLocalInstallations(opts)
+	if len(catalog.Installations) > 0 {
+		return catalog.Installations[0], true, nil
+	}
+	if catalog.ExplicitError != "" {
+		return LocalInstallation{}, false, errors.New(catalog.ExplicitError)
+	}
+	return LocalInstallation{}, false, nil
+}
+
+func detectLocalInstallationsForOS(opts DetectOptions, hostOS string) LocalCatalog {
+	catalog := LocalCatalog{
+		BuiltinVersion: BuiltinRelease,
+		FirefoxMajor:   camoufoxFirefoxMajor,
+		Installations:  make([]LocalInstallation, 0),
+	}
+	seen := make(map[string]struct{})
+	addCandidate := func(path string, source string, allowAnyName bool) error {
+		if strings.TrimSpace(path) == "" {
+			return nil
+		}
+		exe, build, err := validateExecutablePathForOS(path, hostOS, allowAnyName)
+		if err != nil {
+			return err
+		}
+		key := canonicalPathKey(exe, hostOS)
+		if _, dup := seen[key]; dup {
+			return nil
+		}
+		seen[key] = struct{}{}
+		catalog.Installations = append(catalog.Installations, LocalInstallation{
+			BuildInfo: build,
+			Dir:       filepath.Dir(exe),
+			Source:    source,
+		})
+		return nil
+	}
+	scanSubdirs := func(parent string, source string) {
+		parent = strings.TrimSpace(parent)
+		if parent == "" {
+			return
+		}
+		_ = addCandidate(parent, source, false)
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			_ = addCandidate(filepath.Join(parent, entry.Name()), source, false)
+		}
+	}
+
+	// 1. 插件显式配置 camoufox_path
+	if explicit := strings.TrimSpace(opts.ExplicitPath); explicit != "" {
+		if err := addCandidate(explicit, "config", true); err != nil {
+			catalog.ExplicitError = fmt.Sprintf("camoufox_path 配置无效: %v", err)
+		}
+	}
+
+	// 2. 环境变量 CAMOUFOX_PATH / AISTUDIO2API_CAMOUFOX_PATH
+	for _, envKey := range []string{"CAMOUFOX_PATH", "AISTUDIO2API_CAMOUFOX_PATH"} {
+		if envPath := strings.TrimSpace(os.Getenv(envKey)); envPath != "" {
+			if err := addCandidate(envPath, "env", true); err != nil && catalog.ExplicitError == "" {
+				catalog.ExplicitError = fmt.Sprintf("%s 无效: %v", envKey, err)
+			}
+		}
+	}
+
+	// 3. 插件数据目录与运行目录下手动放置的 Camoufox（仅只读探测，绝不下载）
+	for _, extraDir := range opts.ExtraDirs {
+		extraDir = strings.TrimSpace(extraDir)
+		if extraDir == "" {
+			continue
+		}
+		_ = addCandidate(extraDir, "plugin_dir", false)
+		_ = addCandidate(filepath.Join(extraDir, "camoufox"), "plugin_dir", false)
+		_ = addCandidate(filepath.Join(extraDir, "runtime", "camoufox"), "plugin_dir", false)
+		scanSubdirs(filepath.Join(extraDir, "camoufox-versions"), "plugin_dir")
+		scanSubdirs(filepath.Join(extraDir, "runtime", "camoufox-versions"), "plugin_dir")
+	}
+
+	// 4. 独立版 AIStudio2API 桌面端默认数据目录（macOS: ~/Library/Application Support/AIStudio2API/runtime，
+	//    Linux: ~/.config/AIStudio2API/runtime & ~/.local/share/AIStudio2API/runtime，
+	//    Windows: %APPDATA%\AIStudio2API\runtime & %LOCALAPPDATA%\AIStudio2API\runtime）
+	for _, runtimeDir := range standaloneAIStudioRuntimeDirs(hostOS) {
+		_ = addCandidate(filepath.Join(runtimeDir, "camoufox"), "aistudio2api_desktop", false)
+		scanSubdirs(filepath.Join(runtimeDir, "camoufox-versions"), "aistudio2api_desktop")
+	}
+
+	// 5. 当前工作目录及可执行文件旁已有 runtime/camoufox
+	var runtimeDirs []string
+	if abs, err := filepath.Abs("runtime"); err == nil {
+		runtimeDirs = append(runtimeDirs, abs)
+	}
+	if self, err := os.Executable(); err == nil {
+		if abs, absErr := filepath.Abs(filepath.Join(filepath.Dir(self), "runtime")); absErr == nil && !slices.Contains(runtimeDirs, abs) {
+			runtimeDirs = append(runtimeDirs, abs)
+		}
+	}
+	for _, runtimeDir := range runtimeDirs {
+		_ = addCandidate(filepath.Join(runtimeDir, "camoufox"), "runtime", false)
+		scanSubdirs(filepath.Join(runtimeDir, "camoufox-versions"), "runtime")
+	}
+
+	// 5. CAMOUFOX_INSTALL_DIR（camoufox-js 等社区工具常见环境变量）
+	if envDir := strings.TrimSpace(os.Getenv("CAMOUFOX_INSTALL_DIR")); envDir != "" {
+		scanSubdirs(envDir, "env_dir")
+	}
+
+	// 6. 平台常见应用安装目录
+	for _, appDir := range platformAppDirs(hostOS) {
+		_ = addCandidate(appDir, "app_dir", false)
+	}
+
+	// 7. Python camoufox 默认缓存目录（platformdirs.user_cache_dir("camoufox")）与 Playwright 缓存目录
+	for _, dir := range camoufoxDefaultCacheDirs(hostOS) {
+		scanSubdirs(dir, "camoufox_cache")
+		scanSubdirs(filepath.Join(dir, "versions"), "camoufox_cache")
+	}
+	for _, dir := range playwrightDefaultCacheDirs(hostOS) {
+		scanSubdirs(dir, "playwright_cache")
+	}
+
+	// 8. 系统 PATH
+	var binNames []string
+	switch hostOS {
+	case "windows":
+		binNames = []string{"camoufox.exe"}
+	case "linux":
+		binNames = []string{"camoufox-bin", "camoufox"}
+	default:
+		binNames = []string{"camoufox"}
+	}
+	for _, name := range binNames {
+		if found, err := exec.LookPath(name); err == nil && found != "" {
+			_ = addCandidate(found, "path", false)
+		}
+	}
+
+	sortInstallations(catalog.Installations)
+	return catalog
+}
+
+func sortInstallations(items []LocalInstallation) {
+	slices.SortStableFunc(items, func(a, b LocalInstallation) int {
+		sa, sb := installationRank(a), installationRank(b)
+		if sa != sb {
+			if sa > sb {
+				return -1
+			}
+			return 1
+		}
+		if a.FirefoxMajor != b.FirefoxMajor {
+			if a.FirefoxMajor > b.FirefoxMajor {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(b.Version, a.Version)
+	})
+}
+
+func installationRank(item LocalInstallation) int {
+	score := 0
+	switch item.Source {
+	case "config":
+		score += 10000
+	case "env":
+		score += 9000
+	case "plugin_dir":
+		score += 500
+	case "aistudio2api_desktop":
+		score += 475
+	case "runtime":
+		score += 450
+	case "app_dir":
+		score += 400
+	case "env_dir":
+		score += 350
+	case "camoufox_cache":
+		score += 300
+	case "playwright_cache":
+		score += 200
+	case "path":
+		score += 100
+	}
+	if item.Builtin {
+		score += 4000
+	}
+	if item.SameMajor {
+		score += 2000
+	}
+	if item.BiDiStealth {
+		score += 800
+	}
+	if item.HasWindowsFonts {
+		score += 400
+	}
+	return score
+}
+
+func canonicalPathKey(path string, hostOS string) string {
+	cleaned := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = resolved
+	}
+	if hostOS == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+// standaloneAIStudioRuntimeDirs 返回独立版 AIStudio2API 在各平台默认存放 runtime/camoufox 的目录
+func standaloneAIStudioRuntimeDirs(hostOS string) []string {
+	var dirs []string
+	appendUnique := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir != "" && !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	home, _ := os.UserHomeDir()
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		appendUnique(filepath.Join(cfgDir, "AIStudio2API", "runtime"))
+	}
+	switch hostOS {
+	case "darwin":
+		if home != "" {
+			appendUnique(filepath.Join(home, "Library", "Application Support", "AIStudio2API", "runtime"))
+		}
+	case "windows":
+		for _, envKey := range []string{"APPDATA", "LOCALAPPDATA", "ProgramFiles"} {
+			if root := strings.TrimSpace(os.Getenv(envKey)); root != "" {
+				appendUnique(filepath.Join(root, "AIStudio2API", "runtime"))
+			}
+		}
+		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+			appendUnique(filepath.Join(local, "Programs", "AIStudio2API", "runtime"))
+		}
+	default:
+		if xdgCfg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdgCfg != "" {
+			appendUnique(filepath.Join(xdgCfg, "AIStudio2API", "runtime"))
+		}
+		if xdgData := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdgData != "" {
+			appendUnique(filepath.Join(xdgData, "AIStudio2API", "runtime"))
+		}
+		if home != "" {
+			appendUnique(filepath.Join(home, ".config", "AIStudio2API", "runtime"))
+			appendUnique(filepath.Join(home, ".local", "share", "AIStudio2API", "runtime"))
+		}
+	}
+	return dirs
+}
+
+func platformAppDirs(hostOS string) []string {
+	var dirs []string
+	home, _ := os.UserHomeDir()
+	switch hostOS {
+	case "darwin":
+		dirs = append(dirs, "/Applications/Camoufox.app")
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, "Applications", "Camoufox.app"))
+		}
+	case "windows":
+		for _, root := range []string{
+			strings.TrimSpace(os.Getenv("ProgramFiles")),
+			strings.TrimSpace(os.Getenv("ProgramFiles(x86)")),
+		} {
+			if root != "" {
+				dirs = append(dirs, filepath.Join(root, "Camoufox"))
+			}
+		}
+		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+			dirs = append(dirs, filepath.Join(local, "Programs", "Camoufox"))
+		}
+	case "linux":
+		dirs = append(dirs,
+			"/opt/camoufox",
+			"/usr/local/lib/camoufox",
+			"/usr/lib/camoufox",
+			"/usr/share/camoufox",
+		)
+	}
+	return dirs
+}
+
+func camoufoxDefaultCacheDirs(hostOS string) []string {
+	var dirs []string
+	switch hostOS {
+	case "windows":
+		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+			dirs = append(dirs, filepath.Join(local, "camoufox", "camoufox", "Cache"))
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			dirs = append(dirs, filepath.Join(home, ".cache", "camoufox"))
+		}
+	case "darwin":
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			dirs = append(dirs, filepath.Join(home, "Library", "Caches", "camoufox"))
+		}
+	default:
+		if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
+			dirs = append(dirs, filepath.Join(xdg, "camoufox"))
+		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+			dirs = append(dirs, filepath.Join(home, ".cache", "camoufox"))
+		}
+	}
+	return dirs
+}
+
+func playwrightDefaultCacheDirs(hostOS string) []string {
+	var dirs []string
+	if env := strings.TrimSpace(os.Getenv("PLAYWRIGHT_BROWSERS_PATH")); env != "" && env != "0" {
+		dirs = append(dirs, env)
+	}
+	switch hostOS {
+	case "windows":
+		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+			dirs = append(dirs, filepath.Join(local, "ms-playwright"))
+		}
+	case "darwin":
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			dirs = append(dirs, filepath.Join(home, "Library", "Caches", "ms-playwright"))
+		}
+	default:
+		if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
+			dirs = append(dirs, filepath.Join(xdg, "ms-playwright"))
+		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+			dirs = append(dirs, filepath.Join(home, ".cache", "ms-playwright"))
+		}
+	}
+	return dirs
+}

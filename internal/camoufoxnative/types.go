@@ -196,10 +196,6 @@ func NewLiveView() *LiveView {
 
 func (v *LiveView) Close() {}
 
-func HasDisplay() bool {
-	return false
-}
-
 // windowsChromeHeight 为 Windows 版 Camoufox 顶部浏览器界面的 CSS 像素高度
 const windowsChromeHeight = 85
 

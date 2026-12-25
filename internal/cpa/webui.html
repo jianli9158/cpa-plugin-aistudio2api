@@ -532,6 +532,7 @@
         <h1>AIStudio2API 插件控制台</h1>
         <span id="stateBadge" class="badge"><span class="status-dot"></span>加载中</span>
         <span id="waaBadge" class="badge accent">WAA: spidermonkey</span>
+        <span id="loginBrowserBadge" class="badge">登录隔离: 检测中</span>
         <span id="assistantBadge" class="badge">Build 助手: 已保护禁用</span>
       </div>
       <div class="subtitle">
@@ -597,15 +598,15 @@
     </div>
 
     <div class="login-grid">
-      <!-- 方式一：本机 Chrome 无痕登录 -->
+      <!-- 方式一：本机隔离浏览器登录（优先 Camoufox 指纹隔离，未检测到时自动回退 Chrome） -->
       <div class="method-panel recommended">
         <div>
           <div class="method-title">
-            <span>方式一：本机 Chrome 独立窗口登录</span>
-            <span class="badge success">推荐 · 自动完成条款与 Drive 授权</span>
+            <span id="loginMethodTitle">方式一：本机独立窗口登录（Camoufox 优先 / Chrome 回退）</span>
+            <span id="loginMethodBadge" class="badge success">推荐 · 自动完成条款与 Drive 授权</span>
           </div>
           <div id="chromeLoginHint" class="method-desc">
-            启动隔离的本机 Chrome 窗口（独立临时目录，不读取本机已有浏览器数据），完成新号条款确认与 Google Drive 授权后自动拉取凭证并关闭窗口。
+            优先自动识别本机已安装的 Camoufox 启动每账户独立指纹隔离窗口（与 SpiderMonkey 运行时共享同一套持久化环境特征），未检测到 Camoufox 时自动回退至本机 Chrome 独立窗口。
           </div>
           <div style="margin-bottom: 12px;">
             <label class="field-label" for="chromeLoginProxy">无痕登录专属单账户代理（可选，留空则使用全局或直连）</label>
@@ -745,6 +746,29 @@ const translations = {
   '添加 / 登录 Google AI Studio 账户': 'Add / sign in to a Google AI Studio account',
   '账户池与 WAA 状态': 'Account pool and WAA status',
   '启动本机 Chrome 无痕登录': 'Sign in using local Chrome',
+  '启动本机 Camoufox 指纹隔离登录': 'Sign in using local Camoufox (isolated fingerprint)',
+  '启动本机 Chrome 独立窗口登录（未检测到 Camoufox，已回退）': 'Sign in using local Chrome (Camoufox not found, fallback)',
+  '未检测到可用登录浏览器（Camoufox / Chrome）': 'No local login browser found (Camoufox / Chrome)',
+  '登录隔离: 检测中': 'Login browser: detecting',
+  '登录隔离: Camoufox': 'Login isolation: Camoufox',
+  '登录回退: Chrome': 'Login fallback: Chrome',
+  '登录引擎: Chrome (强制)': 'Login browser: Chrome (forced)',
+  '登录隔离: 未找到 Camoufox': 'Login isolation: Camoufox not found',
+  '登录引擎: 无可用浏览器': 'Login browser: none found',
+  '方式一：本机独立窗口登录（Camoufox 优先 / Chrome 回退）': 'Option 1: Local isolated window (Camoufox first / Chrome fallback)',
+  '方式一：本机 Camoufox 指纹隔离登录': 'Option 1: Local Camoufox fingerprint-isolated login',
+  '方式一：本机 Chrome 独立窗口登录（回退）': 'Option 1: Local Chrome window (Camoufox fallback)',
+  '优先自动识别本机已安装的 Camoufox 启动每账户独立指纹隔离窗口（与 SpiderMonkey 运行时共享同一套持久化环境特征），未检测到 Camoufox 时自动回退至本机 Chrome 独立窗口。': 'Automatically detects locally installed Camoufox for per-account fingerprint isolation (shared with SpiderMonkey runtime); falls back to local Chrome if Camoufox is not installed.',
+  '已识别本机 Camoufox': 'Detected local Camoufox',
+  '将启用每账户独立环境特征隔离（UA / WebGL / 字体 / 语音 / 时区 / 临时 Profile），不自动下载外部组件。': 'Uses per-account fingerprint isolation (UA / WebGL / fonts / voices / timezone / temp profile) without downloading external binaries.',
+  '未检测到本机 Camoufox，将自动回退至本机 Chrome 独立窗口登录。如需更强多账号环境特征隔离，可自行安装 Camoufox 或在插件配置中指定 camoufox_path。': 'Camoufox was not detected locally; falling back to an isolated Chrome window. Install Camoufox locally or set camoufox_path in plugin config for full per-account fingerprint isolation.',
+  '当前策略已强制为 Chrome 登录，如需启用 Camoufox 指纹隔离请将 login_browser 设为 auto 或 camoufox。': 'Login browser is forced to Chrome. Set login_browser to auto or camoufox to enable Camoufox fingerprint isolation.',
+  '当前策略已强制为 Camoufox，但未检测到可用安装。请自行安装 Camoufox、设置 camoufox_path，或将 login_browser 改回 auto。': 'Login browser is forced to Camoufox, but no valid installation was found. Install Camoufox, configure camoufox_path, or switch login_browser back to auto.',
+  '正在等待 Camoufox 指纹隔离窗口完成登录与授权...': 'Waiting for Camoufox isolated window to finish sign-in and authorization...',
+  '已启动本机 Camoufox 指纹隔离窗口，请登录 Google 账号并完成 AI Studio 授权，完成后窗口将自动关闭...': 'A fingerprint-isolated Camoufox window has opened. Sign in and authorize AI Studio; the window will close automatically...',
+  'Camoufox 登录成功，已自动导入账户: ': 'Camoufox login succeeded and imported account: ',
+  'Camoufox 登录未完成: ': 'Camoufox login did not complete: ',
+  ' 启动本机 Camoufox 指纹隔离窗口，请使用该谷歌账号完成登录...': ': opened a fingerprint-isolated Camoufox window. Sign in with that Google account...',
   '导入 Cookie / StorageState 账户': 'Import Cookie / StorageState account',
   '预览 Cookie 内账号': 'Preview accounts in Cookie',
   '冷却中账户一览': 'Cooldown overview',
@@ -947,6 +971,16 @@ let latestCooldowns = [];
 let editingProxyAccountId = null;
 let editingProxyDraft = '';
 let toastTimer = null;
+let latestLoginBrowserStatus = {
+  mode: 'auto',
+  active: '',
+  camoufoxAvailable: false,
+  camoufoxVersion: '',
+  camoufoxSource: '',
+  camoufoxWarning: '',
+  camoufoxError: '',
+  chromeAvailable: false
+};
 
 function updateKeyBadge() {
   const badge = document.getElementById('keyStatusBadge');
@@ -1128,6 +1162,7 @@ async function loadStatus() {
       }
     }
     document.getElementById('waaBadge').textContent = 'WAA: ' + (data.waa_backend || 'spidermonkey');
+    updateLoginBrowserUI(data);
     const assistantBadge = document.getElementById('assistantBadge');
     if (assistantBadge) {
       const enabled = Boolean(data.enable_assistant_models);
@@ -1497,34 +1532,129 @@ async function stopService() {
   }
 }
 
+function updateLoginBrowserUI(data) {
+  const mode = data.login_browser_mode || 'auto';
+  const active = data.active_login_browser || '';
+  latestLoginBrowserStatus = {
+    mode,
+    active,
+    camoufoxAvailable: Boolean(data.camoufox_available),
+    camoufoxVersion: data.camoufox_version || '',
+    camoufoxSource: data.camoufox_source || '',
+    camoufoxWarning: data.camoufox_warning || '',
+    camoufoxError: data.camoufox_error || '',
+    chromeAvailable: Boolean(data.chrome_available)
+  };
+  const badge = document.getElementById('loginBrowserBadge');
+  const title = document.getElementById('loginMethodTitle');
+  const hint = document.getElementById('chromeLoginHint');
+  const btn = document.getElementById('chromeLoginBtn');
+
+  if (active === 'camoufox') {
+    const verSuffix = latestLoginBrowserStatus.camoufoxVersion ? (' ' + latestLoginBrowserStatus.camoufoxVersion) : '';
+    if (badge) {
+      badge.textContent = t('登录隔离: Camoufox') + verSuffix;
+      badge.className = 'badge success';
+      badge.title = latestLoginBrowserStatus.camoufoxWarning || (data.camoufox_binary || '');
+    }
+    if (title) title.textContent = t('方式一：本机 Camoufox 指纹隔离登录');
+    if (hint) {
+      let text = t('已识别本机 Camoufox') + verSuffix + ' · ' + t('将启用每账户独立环境特征隔离（UA / WebGL / 字体 / 语音 / 时区 / 临时 Profile），不自动下载外部组件。');
+      if (latestLoginBrowserStatus.camoufoxWarning) {
+        text += ' [' + latestLoginBrowserStatus.camoufoxWarning + ']';
+      }
+      hint.textContent = text;
+    }
+    if (btn && !btn.disabled) btn.textContent = t('启动本机 Camoufox 指纹隔离登录');
+  } else if (active === 'chrome') {
+    if (badge) {
+      badge.textContent = mode === 'chrome' ? t('登录引擎: Chrome (强制)') : t('登录回退: Chrome');
+      badge.className = 'badge ' + (mode === 'chrome' ? 'accent' : 'warning');
+      badge.title = latestLoginBrowserStatus.camoufoxError || (data.chrome_binary || '');
+    }
+    if (title) {
+      title.textContent = mode === 'chrome'
+        ? t('方式一：本机 Chrome 独立窗口登录')
+        : t('方式一：本机 Chrome 独立窗口登录（回退）');
+    }
+    if (hint) {
+      let text = mode === 'chrome'
+        ? t('当前策略已强制为 Chrome 登录，如需启用 Camoufox 指纹隔离请将 login_browser 设为 auto 或 camoufox。')
+        : t('未检测到本机 Camoufox，将自动回退至本机 Chrome 独立窗口登录。如需更强多账号环境特征隔离，可自行安装 Camoufox 或在插件配置中指定 camoufox_path。');
+      if (latestLoginBrowserStatus.camoufoxError) {
+        text += ' (' + latestLoginBrowserStatus.camoufoxError + ')';
+      }
+      hint.textContent = text;
+    }
+    if (btn && !btn.disabled) {
+      btn.textContent = mode === 'chrome'
+        ? t('启动本机 Chrome 无痕登录')
+        : t('启动本机 Chrome 独立窗口登录（未检测到 Camoufox，已回退）');
+    }
+  } else {
+    if (badge) {
+      badge.textContent = mode === 'camoufox' ? t('登录隔离: 未找到 Camoufox') : t('登录引擎: 无可用浏览器');
+      badge.className = 'badge danger';
+      badge.title = latestLoginBrowserStatus.camoufoxError || '';
+    }
+    if (hint) {
+      let text = mode === 'camoufox'
+        ? t('当前策略已强制为 Camoufox，但未检测到可用安装。请自行安装 Camoufox、设置 camoufox_path，或将 login_browser 改回 auto。')
+        : t('未检测到可用登录浏览器（Camoufox / Chrome）');
+      if (latestLoginBrowserStatus.camoufoxError) {
+        text += ' (' + latestLoginBrowserStatus.camoufoxError + ')';
+      }
+      hint.textContent = text;
+    }
+    if (btn && !btn.disabled) btn.textContent = t('未检测到可用登录浏览器（Camoufox / Chrome）');
+  }
+}
+
 async function loginWithChromeBrowser() {
   const btn = document.getElementById('chromeLoginBtn');
   const proxyInput = document.getElementById('chromeLoginProxy');
   const proxy = proxyInput ? proxyInput.value.trim() : '';
+  const useCamoufox = latestLoginBrowserStatus.active === 'camoufox';
   if (btn) {
     btn.disabled = true;
-    btn.textContent = t('正在等待 Chrome 窗口完成登录与授权...');
+    btn.textContent = useCamoufox
+      ? t('正在等待 Camoufox 指纹隔离窗口完成登录与授权...')
+      : t('正在等待 Chrome 窗口完成登录与授权...');
   }
   try {
-    showToast(t('已启动本机 Chrome 独立窗口，请登录 Google 账号并完成 AI Studio 授权，完成后窗口将自动关闭...'), false);
+    showToast(useCamoufox
+      ? t('已启动本机 Camoufox 指纹隔离窗口，请登录 Google 账号并完成 AI Studio 授权，完成后窗口将自动关闭...')
+      : t('已启动本机 Chrome 独立窗口，请登录 Google 账号并完成 AI Studio 授权，完成后窗口将自动关闭...'), false);
     const res = await apiCall('/v0/management/aistudio2api/accounts/login-browser', 'POST', { proxy });
     const accId = res.account ? res.account.id : '';
-    showToast(t('Chrome 登录成功，已自动导入账户: ') + accId, false);
+    showToast((useCamoufox ? t('Camoufox 登录成功，已自动导入账户: ') : t('Chrome 登录成功，已自动导入账户: ')) + accId, false);
     await loadStatus();
     loadLogs();
   } catch (e) {
-    showToast(t('Chrome 登录未完成: ') + e.message, true);
+    showToast((useCamoufox ? t('Camoufox 登录未完成: ') : t('Chrome 登录未完成: ')) + e.message, true);
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = t('启动本机 Chrome 无痕登录');
+      updateLoginBrowserUI({
+        login_browser_mode: latestLoginBrowserStatus.mode,
+        active_login_browser: latestLoginBrowserStatus.active,
+        camoufox_available: latestLoginBrowserStatus.camoufoxAvailable,
+        camoufox_version: latestLoginBrowserStatus.camoufoxVersion,
+        camoufox_source: latestLoginBrowserStatus.camoufoxSource,
+        camoufox_warning: latestLoginBrowserStatus.camoufoxWarning,
+        camoufox_error: latestLoginBrowserStatus.camoufoxError,
+        chrome_available: latestLoginBrowserStatus.chromeAvailable
+      });
     }
   }
 }
 
 async function reloginAccount(id) {
+  const useCamoufox = latestLoginBrowserStatus.active === 'camoufox';
   try {
-    showToast(t('已为账户 ') + id + t(' 启动本机 Chrome 独立窗口，请使用该谷歌账号完成登录...'), false);
+    showToast(t('已为账户 ') + id + (useCamoufox
+      ? t(' 启动本机 Camoufox 指纹隔离窗口，请使用该谷歌账号完成登录...')
+      : t(' 启动本机 Chrome 独立窗口，请使用该谷歌账号完成登录...')), false);
     const res = await apiCall('/v0/management/aistudio2api/accounts/relogin', 'POST', { account_id: id });
     showToast(t('账户 ') + (res.account ? res.account.id : id) + t(' 重新登录并更新成功！'), false);
     await loadStatus();

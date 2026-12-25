@@ -23,6 +23,8 @@ type PluginConfig struct {
 	AccountsDir            string        `json:"accounts_dir" yaml:"accounts_dir"`
 	Proxy                  string        `json:"proxy" yaml:"proxy"`
 	WAABackend             string        `json:"waa_backend" yaml:"waa_backend"`
+	LoginBrowser           string        `json:"login_browser" yaml:"login_browser"`
+	CamoufoxPath           string        `json:"camoufox_path" yaml:"camoufox_path"`
 	WarmWorkers            *int          `json:"warm_workers" yaml:"warm_workers"`
 	MaxActiveWorkers       *int          `json:"max_active_workers" yaml:"max_active_workers"`
 	WarmStartupConc        *int          `json:"warm_startup_concurrency" yaml:"warm_startup_concurrency"`
@@ -96,6 +98,12 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 			}
 			if pcfg.WAABackend == "" {
 				pcfg.WAABackend = opt.WAABackend
+			}
+			if pcfg.LoginBrowser == "" {
+				pcfg.LoginBrowser = opt.LoginBrowser
+			}
+			if pcfg.CamoufoxPath == "" {
+				pcfg.CamoufoxPath = opt.CamoufoxPath
 			}
 			if pcfg.WarmWorkers == nil {
 				pcfg.WarmWorkers = opt.WarmWorkers
@@ -294,6 +302,31 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 		waaBackend = config.WAABackendSpiderMonkey
 	}
 
+	loginBrowser := strings.ToLower(strings.TrimSpace(pcfg.LoginBrowser))
+	if loginBrowser == "" {
+		loginBrowser = strings.ToLower(strings.TrimSpace(os.Getenv("LOGIN_BROWSER")))
+	}
+	switch loginBrowser {
+	case config.LoginBrowserCamoufox, config.LoginBrowserChrome:
+	default:
+		loginBrowser = config.LoginBrowserAuto
+	}
+	pcfg.LoginBrowser = loginBrowser
+
+	camoufoxPath := strings.TrimSpace(pcfg.CamoufoxPath)
+	if camoufoxPath == "" {
+		camoufoxPath = strings.TrimSpace(os.Getenv("CAMOUFOX_PATH"))
+	}
+	if camoufoxPath == "" {
+		camoufoxPath = strings.TrimSpace(os.Getenv("AISTUDIO2API_CAMOUFOX_PATH"))
+	}
+	if strings.HasPrefix(camoufoxPath, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			camoufoxPath = filepath.Join(home, camoufoxPath[2:])
+		}
+	}
+	pcfg.CamoufoxPath = camoufoxPath
+
 	warmWorkers := 2
 	if pcfg.WarmWorkers != nil && *pcfg.WarmWorkers >= 1 {
 		warmWorkers = *pcfg.WarmWorkers
@@ -328,6 +361,8 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 	cfg.AuthStates = accountsDir
 	cfg.Proxy = strings.TrimSpace(pcfg.Proxy)
 	cfg.WAABackend = waaBackend
+	cfg.LoginBrowser = loginBrowser
+	cfg.CamoufoxPath = camoufoxPath
 	cfg.InitTimeout = 2 * time.Minute
 	cfg.RequestTimeout = 10 * time.Minute
 	cfg.WarmWorkerLimit = warmWorkers

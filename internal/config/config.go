@@ -76,6 +76,7 @@ var configFields = []configField{
 	textField("GENERATE_CONTENT_ACCOUNTS", func(c *Config) *string { return &c.GenerateContentAccounts }, strings.TrimSpace),
 	textField("BUILD_CHAT_ACCOUNTS", func(c *Config) *string { return &c.BuildChatAccounts }, strings.TrimSpace),
 	textField("WAA_BACKEND", func(c *Config) *string { return &c.WAABackend }, lowerTrim),
+	textField("LOGIN_BROWSER", func(c *Config) *string { return &c.LoginBrowser }, lowerTrim),
 	boolField("CAMOUFOX_HEADED", func(c *Config) *bool { return &c.CamoufoxHeaded }),
 	textField("CAMOUFOX_BROWSER_MODE", func(c *Config) *string { return &c.CamoufoxBrowserMode }, lowerTrim),
 	textField("CAMOUFOX_PATH", func(c *Config) *string { return &c.CamoufoxPath }, strings.TrimSpace),
@@ -134,6 +135,15 @@ const WAABackendCamoufox = "camoufox"
 
 // WAABackendSpiderMonkey 表示由进程内的 SpiderMonkey 承担 WAA 生命周期
 const WAABackendSpiderMonkey = "spidermonkey"
+
+// LoginBrowserAuto 表示优先识别本机 Camoufox 做指纹隔离登录，缺失或启动失败时自动回退 Chrome
+const LoginBrowserAuto = "auto"
+
+// LoginBrowserCamoufox 表示强制使用本机已安装的 Camoufox 登录
+const LoginBrowserCamoufox = "camoufox"
+
+// LoginBrowserChrome 表示直接使用本机 Chrome 独立窗口登录
+const LoginBrowserChrome = "chrome"
 
 // CamoufoxBrowserModeIsolated 表示每个账户运行独立的 Camoufox 浏览器进程（默认）
 const CamoufoxBrowserModeIsolated = "isolated"
@@ -257,6 +267,7 @@ type Config struct {
 	ModelChannels       string
 	ModelAccounts       string
 	WAABackend          string
+	LoginBrowser        string
 	CamoufoxHeaded      bool
 	CamoufoxBrowserMode string
 	CamoufoxPath        string
@@ -329,6 +340,7 @@ func Default() Config {
 		FileSharingVideos:      true,
 		UpstreamChannels:       []string{"playground"},
 		WAABackend:             WAABackendSpiderMonkey,
+		LoginBrowser:           LoginBrowserAuto,
 		CamoufoxBrowserMode:    CamoufoxBrowserModeIsolated,
 		MediaOutput:            MediaOutputInline,
 	}
@@ -567,6 +579,14 @@ var configChecks = []configCheck{
 			return fmt.Errorf("WAA_BACKEND 必须是 camoufox 或 spidermonkey")
 		}
 		return nil
+	}},
+	{[]string{"LOGIN_BROWSER"}, func(c Config) error {
+		switch c.LoginBrowser {
+		case "", LoginBrowserAuto, LoginBrowserCamoufox, LoginBrowserChrome:
+			return nil
+		default:
+			return fmt.Errorf("LOGIN_BROWSER 必须是 auto、camoufox 或 chrome")
+		}
 	}},
 	{[]string{"CAMOUFOX_BROWSER_MODE"}, func(c Config) error {
 		if c.CamoufoxBrowserMode != CamoufoxBrowserModeIsolated && c.CamoufoxBrowserMode != CamoufoxBrowserModeShared {

@@ -301,6 +301,19 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Description: "BotGuard WAA 证明运行引擎（进程内 SpiderMonkey VM）",
 				},
 				{
+					Name:        "login_browser",
+					Type:        pluginapi.ConfigFieldTypeEnum,
+					Default:     "auto",
+					EnumValues:  []string{"auto", "camoufox", "chrome"},
+					Description: "隔离登录浏览器策略：auto 优先自动识别本机 Camoufox 做指纹隔离，未检测到或启动失败时回退 Chrome（绝不自动下载）",
+				},
+				{
+					Name:        "camoufox_path",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "",
+					Description: "可选：手动指定本机已安装的 Camoufox 可执行文件、安装目录或 macOS .app 路径（留空则自动探测）",
+				},
+				{
 					Name:        "data_dir",
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "~/.aistudio2api",

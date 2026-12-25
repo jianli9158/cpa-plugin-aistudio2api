@@ -32,7 +32,7 @@ func (p *Plugin) handleCLIRegister() (any, error) {
 				Name:         "aistudio2api-login",
 				Type:         "bool",
 				DefaultValue: "false",
-				Usage:        "Launch local Chrome Incognito window to sign in to Google AI Studio and import account",
+				Usage:        "Launch local isolated browser (Camoufox if installed, else Chrome) to sign in to Google AI Studio and import account",
 			},
 			{
 				Name:         "aistudio2api-status",
@@ -64,7 +64,7 @@ func (p *Plugin) handleCLIRun(raw []byte) (any, error) {
 		if err != nil {
 			return pluginapi.CommandLineExecutionResponse{
 				ExitCode: 1,
-				Stderr:   []byte("Chrome Incognito login failed: " + err.Error() + "\n"),
+				Stderr:   []byte("Isolated browser login failed: " + err.Error() + "\n"),
 			}, nil
 		}
 		_ = p.SyncAccountToHostAuth("", created)
@@ -99,8 +99,8 @@ func (p *Plugin) handleManagementRegister() (any, error) {
 			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/service/stop", Description: "Stop AIStudio2API generation service"},
 			{Method: http.MethodGet, Path: "/v0/management/aistudio2api/accounts", Description: "List AIStudio2API accounts"},
 			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts", Description: "Import AIStudio2API account from Cookie header or StorageState JSON"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/login-browser", Description: "Launch local Chrome Incognito window to sign in to Google AI Studio and auto-import account"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/relogin", Description: "Re-authenticate an existing AIStudio2API account via local Chrome Incognito window"},
+			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/login-browser", Description: "Launch local isolated browser (Camoufox if installed, else Chrome) to sign in to Google AI Studio and auto-import account"},
+			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/relogin", Description: "Re-authenticate an existing AIStudio2API account via local isolated browser (Camoufox if installed, else Chrome)"},
 			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/discover-cookies", Description: "Discover Google accounts inside pasted Cookie text"},
 			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/refresh", Description: "Refresh an account's model catalog and benefit tier"},
 			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/update", Description: "Update account settings (enabled, proxy, locale, timezone)"},
@@ -203,7 +203,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 
 	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/login-browser":
 		if !p.chromeLogin.TryLock() {
-			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "已有一个本机 Chrome 无痕登录窗口正在进行中，请在该窗口完成登录或关闭它后重试"}), nil
+			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "已有一个本机隔离登录窗口正在进行中，请在该窗口完成登录或关闭它后重试"}), nil
 		}
 		defer p.chromeLogin.Unlock()
 		var input api.AccountCreateInput
@@ -222,7 +222,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		return jsonManagementResponse(http.StatusCreated, map[string]any{"account": redactAdminAccount(created)}), nil
 	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/relogin":
 		if !p.chromeLogin.TryLock() {
-			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "已有一个本机 Chrome 无痕登录窗口正在进行中，请在该窗口完成登录或关闭它后重试"}), nil
+			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "已有一个本机隔离登录窗口正在进行中，请在该窗口完成登录或关闭它后重试"}), nil
 		}
 		defer p.chromeLogin.Unlock()
 		var body struct {
@@ -593,19 +593,31 @@ func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.
 	}
 	activeReqs, _ := rt.Admin.Requests(p.ctx)
 	models, _ := rt.Admin.CatalogModels(p.ctx)
-	chromeBin, _ := aistudio.FindLocalChromeBinary()
+	loginBrowser := rt.LoginBrowserStatus(true)
 	return jsonManagementResponse(http.StatusOK, map[string]any{
-		"status":           status,
-		"accounts":         accounts,
-		"cooldowns":        cooldowns,
-		"active_requests":  activeReqs,
-		"models_count":     len(models),
-		"waa_backend":      p.appCfg.WAABackend,
-		"data_dir":         p.pluginCfg.DataDir,
-		"accounts_dir":     p.appCfg.AuthStates,
-		"chrome_available": chromeBin != "",
-		"chrome_binary":    chromeBin,
-		"enable_assistant_models": p.appCfg.EnableAssistantModels,
+		"status":                     status,
+		"accounts":                   accounts,
+		"cooldowns":                  cooldowns,
+		"active_requests":            activeReqs,
+		"models_count":               len(models),
+		"waa_backend":                p.appCfg.WAABackend,
+		"data_dir":                   p.pluginCfg.DataDir,
+		"accounts_dir":               p.appCfg.AuthStates,
+		"login_browser_mode":         loginBrowser.Mode,
+		"active_login_browser":       loginBrowser.ActiveBrowser,
+		"camoufox_available":         loginBrowser.CamoufoxAvailable,
+		"camoufox_binary":            loginBrowser.CamoufoxBinary,
+		"camoufox_version":           loginBrowser.CamoufoxVersion,
+		"camoufox_source":            loginBrowser.CamoufoxSource,
+		"camoufox_builtin":           loginBrowser.CamoufoxBuiltin,
+		"camoufox_same_major":        loginBrowser.CamoufoxSameMajor,
+		"camoufox_bidi_stealth":      loginBrowser.CamoufoxBiDiStealth,
+		"camoufox_has_windows_fonts": loginBrowser.CamoufoxHasWinFonts,
+		"camoufox_warning":           loginBrowser.CamoufoxWarning,
+		"camoufox_error":             loginBrowser.CamoufoxError,
+		"chrome_available":           loginBrowser.ChromeAvailable,
+		"chrome_binary":              loginBrowser.ChromeBinary,
+		"enable_assistant_models":    p.appCfg.EnableAssistantModels,
 	})
 }
 

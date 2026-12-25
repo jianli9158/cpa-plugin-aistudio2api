@@ -376,9 +376,11 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 	}
 	hostCallbackID := req.HostCallbackID
 
-	// Immediately launch the local Chrome Incognito window in the background when the user clicks "Start Login" in ECPA
+	loginStatus := rt.LoginBrowserStatus(false)
+	activeBrowser := loginStatus.ActiveBrowser
+	// Immediately launch the local isolated login browser (Camoufox if installed, else Chrome) when the user clicks "Start Login" in ECPA
 	if os.Getenv("AISTUDIO2API_NO_AUTO_BROWSER") == "" {
-		if chromeBin, _ := aistudio.FindLocalChromeBinary(); chromeBin != "" && p.chromeLogin.TryLock() {
+		if activeBrowser != "" && p.chromeLogin.TryLock() {
 			loginCtx := p.pluginCtx()
 			go func(ctx context.Context, state string, proxy string, cbID string) {
 				defer p.chromeLogin.Unlock()
@@ -419,14 +421,23 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 
 	origin := resolveHostOrigin(req.BaseURL)
 	loginURL := origin + "/v0/resource/plugins/aistudio2api/accounts"
+	instructions := "Local isolated browser window has been launched for Google AI Studio login. Complete sign-in there, or open " + loginURL + " to manage accounts."
+	switch activeBrowser {
+	case aistudio.LoginBrowserCamoufox:
+		instructions = "Local Camoufox fingerprint-isolated window has been launched for Google AI Studio login. Complete sign-in there, or open " + loginURL + " to manage accounts."
+	case aistudio.LoginBrowserChrome:
+		instructions = "Local Chrome isolated window has been launched for Google AI Studio login (Camoufox not detected). Complete sign-in there, or open " + loginURL + " to manage accounts."
+	}
 	return pluginapi.AuthLoginStartResponse{
 		Provider:  ProviderID,
 		URL:       loginURL,
 		State:     stateID,
 		ExpiresAt: time.Now().Add(10 * time.Minute),
 		Metadata: map[string]any{
-			"instructions": "Local Chrome Incognito window has been launched for Google AI Studio login. Complete sign-in there, or open " + loginURL + " to manage accounts.",
-			"resource_url": loginURL,
+			"instructions":         instructions,
+			"resource_url":         loginURL,
+			"active_login_browser": activeBrowser,
+			"camoufox_available":   loginStatus.CamoufoxAvailable,
 		},
 	}, nil
 }
@@ -463,7 +474,7 @@ func (p *Plugin) handleAuthLoginPoll(raw []byte) (any, error) {
 			p.loginStateMu.Unlock()
 			return pluginapi.AuthLoginPollResponse{
 				Status:  "success",
-				Message: "AI Studio account logged in via Chrome Incognito: " + doneAccount.Label,
+				Message: "AI Studio account logged in via isolated browser: " + doneAccount.Label,
 				Auth:    authData,
 			}, nil
 		}

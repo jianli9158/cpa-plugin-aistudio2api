@@ -227,6 +227,9 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 			admin.requests.logStage("auth", "ERROR", api.LogStage{Name: "账户添加", State: "failed"}, "账户添加失败", "duration", time.Since(startedAt), "error", err)
 		}
 	}()
+	// 先解析出口对应的语言与时区（带 5s 上限），使 Camoufox 登录窗口与后续 SpiderMonkey 运行时共享一致的地域/时区指纹
+	exit := environment()
+	accountConfig.Locale, accountConfig.Timezone = exit.Locale, exit.Timezone
 	admin.requests.logStage("auth", "INFO", api.LogStage{Name: "账户添加", Step: 1, Steps: 2}, "等待隔离登录")
 	api.ReportTaskStep(ctx, api.TaskStepLogin)
 	result, err := admin.login.Login(ctx, aistudio.IsolatedLoginRequest{
@@ -240,12 +243,10 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 		admin.requests.logStage("auth", "WARN", api.LogStage{Name: "账户添加"}, "Drive 授权失败", "error", result.DriveError)
 	}
 	if result.CloseError != "" {
-		admin.requests.logStage("auth", "WARN", api.LogStage{Name: "账户添加"}, "关闭 Camoufox 失败", "error", result.CloseError)
+		admin.requests.logStage("auth", "WARN", api.LogStage{Name: "账户添加"}, "关闭登录浏览器失败", "error", result.CloseError)
 	}
 	admin.requests.logStage("auth", "INFO", api.LogStage{Name: "账户添加", Step: 2, Steps: 2}, "保存认证状态")
 	api.ReportTaskStep(ctx, api.TaskStepSaving)
-	exit := environment()
-	accountConfig.Locale, accountConfig.Timezone = exit.Locale, exit.Timezone
 	if _, err := aistudio.NewSigner().Authorization(result.StorageState); err != nil {
 		return api.AdminAccount{}, fmt.Errorf("认证状态无法用于 AI Studio: %w", err)
 	}
