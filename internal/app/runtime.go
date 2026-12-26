@@ -133,7 +133,7 @@ func newRuntime(
 	service.discoverHiddenModels.Store(cfg.DiscoverHiddenModels)
 	admin := newRuntimeAdmin(lifecycle, pool, store, service, requests, login, workers, cfg)
 	service.publishStatus = func() { admin.publishStatus(lifecycle) }
-	admin.proxies, admin.globalProxy = proxies, globalProxy
+	admin.proxies = proxies
 	service.proxies, service.rebindAccounts = proxies, admin.rebindAccounts
 	workers.proxyFailed = service.reportProxyFailure
 	probeCtx, stopProbe := context.WithCancel(lifecycle)

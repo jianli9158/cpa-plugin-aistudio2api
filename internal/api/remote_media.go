@@ -40,9 +40,33 @@ func newRemoteMediaClient() *http.Client {
 // remoteMediaConcurrency 是一次请求同时下载的外部媒体 URL 数上限
 const remoteMediaConcurrency = 4
 
+func (s *server) closeRemoteMediaClient() {
+	if s == nil {
+		return
+	}
+	s.remoteMediaMu.Lock()
+	tr := s.remoteMediaTransport
+	s.remoteMediaProxy = ""
+	s.remoteMediaClient = nil
+	s.remoteMediaTransport = nil
+	s.remoteMediaMu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
 func (s *server) remoteMediaClientForRequest() (*http.Client, func(), error) {
 	if s != nil && s.config.EgressProxy != nil {
-		if proxyRaw := strings.TrimSpace(s.config.EgressProxy()); proxyRaw != "" {
+		proxyRaw := strings.TrimSpace(s.config.EgressProxy())
+		if proxyRaw != "" {
+			s.remoteMediaMu.Lock()
+			if s.remoteMediaClient != nil && s.remoteMediaProxy == proxyRaw {
+				client := s.remoteMediaClient
+				s.remoteMediaMu.Unlock()
+				return client, func() {}, nil
+			}
+			s.remoteMediaMu.Unlock()
+
 			v := remoteMediaValidator
 			v.egressProxy = func() string { return proxyRaw }
 			v.envProxy = false
@@ -50,8 +74,31 @@ func (s *server) remoteMediaClientForRequest() (*http.Client, func(), error) {
 			if err != nil {
 				return nil, nil, err
 			}
-			return v.newHTTPClientWithTransport(0, tr, nil), tr.CloseIdleConnections, nil
+			client := v.newHTTPClientWithTransport(0, tr, nil)
+
+			var oldTransport *http.Transport
+			s.remoteMediaMu.Lock()
+			if s.config.Lifecycle != nil && s.config.Lifecycle.Err() != nil {
+				s.remoteMediaMu.Unlock()
+				return client, tr.CloseIdleConnections, nil
+			}
+			if s.remoteMediaClient != nil && s.remoteMediaProxy == proxyRaw {
+				existing := s.remoteMediaClient
+				s.remoteMediaMu.Unlock()
+				tr.CloseIdleConnections()
+				return existing, func() {}, nil
+			}
+			oldTransport = s.remoteMediaTransport
+			s.remoteMediaProxy = proxyRaw
+			s.remoteMediaClient = client
+			s.remoteMediaTransport = tr
+			s.remoteMediaMu.Unlock()
+			if oldTransport != nil {
+				oldTransport.CloseIdleConnections()
+			}
+			return client, func() {}, nil
 		}
+		s.closeRemoteMediaClient()
 	}
 	return remoteMediaClient, func() {}, nil
 }

@@ -83,6 +83,11 @@ type server struct {
 	voiceRankings voiceRankings
 	// liveInteractions 保存 Live Interactions 会话配置与临时令牌
 	liveInteractions *liveInteractionStore
+	// remoteMediaMu 保护按当前出口代理复用的远程媒体客户端与底层 Transport
+	remoteMediaMu        sync.Mutex
+	remoteMediaProxy     string
+	remoteMediaClient    *http.Client
+	remoteMediaTransport *http.Transport
 }
 
 var idSequence atomic.Uint64
@@ -98,6 +103,9 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 		if err := s.media.trim(); err != nil {
 			slog.Warn("媒体目录回收失败", "dir", config.MediaDir, "error", err)
 		}
+	}
+	if config.Lifecycle != nil {
+		context.AfterFunc(config.Lifecycle, s.closeRemoteMediaClient)
 	}
 	public := http.NewServeMux()
 	public.HandleFunc("GET /v1/models", geminiOr(s.handleGeminiModels, s.handleOpenAIModels))

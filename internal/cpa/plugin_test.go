@@ -1692,8 +1692,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.3.6" {
-		t.Fatalf("expected plugin version 1.3.6, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.3.7" {
+		t.Fatalf("expected plugin version 1.3.7, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -1850,6 +1850,9 @@ func TestCamoufoxLoginBrowserDetectionStatusAndHotReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(resDir, "application.ini"), []byte("[App]\nName=Camoufox\nVersion=159.0-beta.44-stealth.2\nBuildID=20261201\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resDir, "omni.ja"), []byte("PK"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

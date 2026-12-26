@@ -239,8 +239,8 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 		cur.config = updatedCurCfg
 		if adminInst, ok := cur.admin.(*runtimeAdmin); ok && adminInst != nil {
 			ra = adminInst
-			prevGlobalProxy = ra.globalProxy
-			ra.config = updatedCurCfg
+			prevGlobalProxy = ra.currentGlobalProxy()
+			ra.setConfig(updatedCurCfg)
 			if drv, ok := ra.login.(*aistudio.AdaptiveLoginDriver); ok {
 				adaptiveLogin = drv
 			}
@@ -265,18 +265,13 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 		if err := ts.setSharedGlobalProxy(globalProxy); err != nil && ts.requests != nil {
 			ts.requests.log("service", "WARN", "热重载全局代理失败", "error", err)
 		}
-		if ra != nil {
-			rt.Manager.mu.Lock()
-			ra.globalProxy = globalProxy
-			rt.Manager.mu.Unlock()
-			if ra.proxies != nil {
-				if changed, err := ra.proxies.SetProxies(prevGlobalProxy, proxyList); err != nil {
-					if ts.requests != nil {
-						ts.requests.log("service", "WARN", "热重载代理池失败", "error", err)
-					}
-				} else if len(changed) > 0 {
-					ra.rebindAccounts(changed)
+		if ra != nil && ra.proxies != nil {
+			if changed, err := ra.proxies.SetProxies(prevGlobalProxy, proxyList); err != nil {
+				if ts.requests != nil {
+					ts.requests.log("service", "WARN", "热重载代理池失败", "error", err)
 				}
+			} else if len(changed) > 0 {
+				ra.rebindAccounts(changed)
 			}
 		}
 		accounts := apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts)

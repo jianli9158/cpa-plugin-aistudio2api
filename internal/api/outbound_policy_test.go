@@ -500,6 +500,141 @@ func TestRemoteMediaBlocksInternalAndRedirectTargets(t *testing.T) {
 	}
 }
 
+func TestOutboundProxyDelegatesDNSAndBlocksLiteralPrivateIPs(t *testing.T) {
+	// 1. Proxy server receives plain HTTP request for a domain whose local DNS returns Fake-IP 198.18.0.1 (or fails),
+	// proving local DNS is bypassed when egress proxy is active and plain HTTP uses standard proxying (not CONNECT :80).
+	var gotMethod, gotHost, gotPath string
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotHost = r.Host
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("proxied-ok"))
+	}))
+	defer proxyServer.Close()
+
+	validator := outboundValidator{
+		kind:             "mcp",
+		configKey:        "allowed_mcp_hosts",
+		allowlist:        ParseOutboundAllowlist("http://fakeip.trusted.example:8080"),
+		requireAllowlist: true,
+		allowRedirects:   false,
+		egressProxy:      func() string { return proxyServer.URL },
+		lookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("198.18.0.1")}, nil
+		},
+	}
+	// validateURL should succeed with egress proxy even when local DNS resolves to Fake-IP 198.18.0.1.
+	if _, _, err := validator.validateURL(t.Context(), "http://fakeip.trusted.example:8080/mcp"); err != nil {
+		t.Fatalf("validateURL with egress proxy failed on Fake-IP: %v", err)
+	}
+	client, err := validator.newHTTPClient(0, nil)
+	if err != nil {
+		t.Fatalf("newHTTPClient: %v", err)
+	}
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://fakeip.trusted.example:8080/mcp", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("proxied plain HTTP request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "proxied-ok" || gotMethod != http.MethodGet || gotHost != "fakeip.trusted.example:8080" || gotPath != "/mcp" {
+		t.Fatalf("unexpected proxy request: method=%q host=%q path=%q body=%q", gotMethod, gotHost, gotPath, string(body))
+	}
+
+	// 2. Even with egress proxy configured, literal private/loopback/metadata IPs and localhost MUST be blocked before hitting proxy.
+	rmProxyValidator := outboundValidator{
+		kind:             "remote_media",
+		requireAllowlist: false,
+		allowRedirects:   false,
+		egressProxy:      func() string { return proxyServer.URL },
+	}
+	rmClient, err := rmProxyValidator.newHTTPClient(0, nil)
+	if err != nil {
+		t.Fatalf("rmProxyValidator.newHTTPClient: %v", err)
+	}
+	for _, blockedURL := range []string{
+		"http://127.0.0.1:8080/secret",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://localhost:8317/v0/management/config",
+		"http://sub.localhost/secret",
+		"http://[::1]:8080/secret",
+	} {
+		breq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, blockedURL, nil)
+		bresp, berr := rmClient.Do(breq)
+		if bresp != nil {
+			bresp.Body.Close()
+		}
+		if !errors.Is(berr, errOutboundBlocked) {
+			t.Errorf("proxied request to %q = %v, want errOutboundBlocked", blockedURL, berr)
+		}
+	}
+
+	// 3. socks5h:// proxy URL is accepted by explicitProxyURL / newTransport.
+	socks5hValidator := outboundValidator{
+		kind:        "remote_media",
+		egressProxy: func() string { return "socks5h://127.0.0.1:1080" },
+	}
+	if tr, err := socks5hValidator.newTransport(); err != nil || tr == nil {
+		t.Fatalf("expected socks5h egress proxy transport to succeed, got tr=%v err=%v", tr, err)
+	}
+}
+
+func TestRemoteMediaClientCachesByProxyAndLifecycleCancelsBackground(t *testing.T) {
+	lifecycle, cancelLifecycle := context.WithCancel(t.Context())
+	defer cancelLifecycle()
+
+	proxyVal := "http://127.0.0.1:7890"
+	s := &server{
+		config: Config{
+			Lifecycle:   lifecycle,
+			EgressProxy: func() string { return proxyVal },
+		},
+	}
+	context.AfterFunc(lifecycle, s.closeRemoteMediaClient)
+
+	c1, clean1, err := s.remoteMediaClientForRequest()
+	if err != nil {
+		t.Fatalf("first remoteMediaClientForRequest: %v", err)
+	}
+	clean1()
+	c2, clean2, err := s.remoteMediaClientForRequest()
+	if err != nil {
+		t.Fatalf("second remoteMediaClientForRequest: %v", err)
+	}
+	clean2()
+	if c1 != c2 {
+		t.Fatalf("expected cached *http.Client to be reused for identical egress proxy")
+	}
+
+	proxyVal = "socks5h://127.0.0.1:1080"
+	c3, clean3, err := s.remoteMediaClientForRequest()
+	if err != nil {
+		t.Fatalf("third remoteMediaClientForRequest: %v", err)
+	}
+	clean3()
+	if c3 == c1 {
+		t.Fatalf("expected new *http.Client when egress proxy changes")
+	}
+
+	// startBackground must survive client request cancel, but cancel immediately when Lifecycle cancels.
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(reqCtx)
+	bgCtx, finish := s.startBackground(req, "resp_lifecycle_test")
+	defer finish()
+
+	cancelReq()
+	if bgCtx.Err() != nil {
+		t.Fatalf("background context must survive client disconnect, got %v", bgCtx.Err())
+	}
+	cancelLifecycle()
+	<-bgCtx.Done()
+	if !errors.Is(bgCtx.Err(), context.Canceled) {
+		t.Fatalf("expected background context to cancel with Lifecycle, got %v", bgCtx.Err())
+	}
+}
+
 type stubService struct{}
 
 func (*stubService) State() string { return "RUNNING" }

@@ -1,0 +1,4 @@
+# Ensure embedded i18n JSON sources keep LF line endings across Windows/macOS/Linux checkouts
+# so messages_sync_test.go always matches the precompressed .json.gz archives.
+internal/i18n/messages/*.json text eol=lf
+internal/i18n/messages/*.json.gz binary

@@ -344,7 +344,7 @@ func newBrowserRoundTripper(proxyURL string) (stdhttp.RoundTripper, error) {
 		switch strings.ToLower(parsed.Scheme) {
 		case "http", "https":
 			sessions.tunnel = true
-		case "socks5":
+		case "socks5", "socks5h":
 		default:
 			return nil, fmt.Errorf("代理协议必须是 http、https 或 socks5")
 		}

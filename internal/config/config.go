@@ -1072,8 +1072,8 @@ func ValidateProxy(value string) error {
 	if err != nil || parsed.Hostname() == "" {
 		return fmt.Errorf("PROXY 必须是 http、https 或 socks5 URL")
 	}
-	switch parsed.Scheme {
-	case "http", "https", "socks5":
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "socks5", "socks5h":
 	default:
 		return fmt.Errorf("PROXY 必须是 http、https 或 socks5 URL")
 	}

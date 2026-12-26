@@ -36,10 +36,10 @@ type runtimeAdmin struct {
 	requests    *requestRegistry
 	login       aistudio.IsolatedLoginDriver
 	workers     *accountWorkerManager
-	configPath  string
-	config      config.Config
-	proxies     *aistudio.ProxyPool
-	globalProxy string
+	configPath string
+	configMu   sync.RWMutex
+	config     config.Config
+	proxies    *aistudio.ProxyPool
 
 	transitionMu sync.Mutex
 	// transitions 是各账户进行中的后台收尾：启停收尾与添加、导入、登录后的目录同步
@@ -1344,6 +1344,26 @@ func (admin *runtimeAdmin) proxyPoolStatus() []api.AdminProxy {
 	return pool
 }
 
+func (admin *runtimeAdmin) currentGlobalProxy() string {
+	if admin == nil || admin.service == nil {
+		return ""
+	}
+	return admin.service.currentCamoufoxProxy()
+}
+
+func (admin *runtimeAdmin) currentConfigProxy() string {
+	admin.configMu.RLock()
+	proxy := admin.config.Proxy
+	admin.configMu.RUnlock()
+	return proxy
+}
+
+func (admin *runtimeAdmin) setConfig(cfg config.Config) {
+	admin.configMu.Lock()
+	admin.config = cfg
+	admin.configMu.Unlock()
+}
+
 func (admin *runtimeAdmin) effectiveProxy(accountProxy string) string {
 	if proxy := strings.TrimSpace(accountProxy); proxy != "" {
 		return proxy
@@ -1351,11 +1371,11 @@ func (admin *runtimeAdmin) effectiveProxy(accountProxy string) string {
 	if proxy := admin.proxies.Next(); proxy != "" {
 		return proxy
 	}
-	return admin.globalProxy
+	return admin.currentGlobalProxy()
 }
 
 func (admin *runtimeAdmin) loginRequest(account *aistudio.Account, directory string) aistudio.IsolatedLoginRequest {
-	proxy := account.EffectiveProxy(admin.globalProxy)
+	proxy := account.EffectiveProxy(admin.currentGlobalProxy())
 	if proxy == "" {
 		proxy = admin.effectiveProxy(account.Config.Proxy)
 	}
@@ -1425,7 +1445,7 @@ func (admin *runtimeAdmin) RuntimeConfig(context.Context) (api.RuntimeConfig, er
 		return api.RuntimeConfig{}, err
 	}
 	value := runtimeConfigDTO(cfg)
-	value.ActiveProxy = admin.config.Proxy
+	value.ActiveProxy = admin.currentConfigProxy()
 	value.ProxyPool = admin.proxyPoolStatus()
 	return value, nil
 }
@@ -1500,7 +1520,7 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	models, _ := admin.CatalogModels(context.Background())
 	admin.requests.publish(api.AdminEvent{Type: "models", Data: map[string]any{"models": models}})
 	value = runtimeConfigDTO(cfg)
-	value.ActiveProxy = admin.config.Proxy
+	value.ActiveProxy = admin.currentConfigProxy()
 	value.ProxyPool = admin.proxyPoolStatus()
 	return value, nil
 }

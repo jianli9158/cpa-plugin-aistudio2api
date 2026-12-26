@@ -7,7 +7,7 @@ import (
 
 // TestValidateProxyCredentials 验证代理 URL 接受账号密码并拒绝空用户名
 func TestValidateProxyCredentials(t *testing.T) {
-	for _, value := range []string{"http://user:secret@127.0.0.1:8080", "socks5://user:secret@127.0.0.1:1080"} {
+	for _, value := range []string{"http://user:secret@127.0.0.1:8080", "socks5://user:secret@127.0.0.1:1080", "socks5h://user:secret@127.0.0.1:1080"} {
 		if err := ValidateProxy(value); err != nil {
 			t.Errorf("ValidateProxy(%q) = %v", value, err)
 		}

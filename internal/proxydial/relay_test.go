@@ -72,7 +72,11 @@ func TestRelayAuthenticatedUpstream(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		client, err := Dialer(&url.URL{Scheme: "socks5", Host: relay.Addr().String()})
+		scheme := "socks5"
+		if password == "secret" {
+			scheme = "socks5h"
+		}
+		client, err := Dialer(&url.URL{Scheme: scheme, Host: relay.Addr().String()})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -653,10 +653,10 @@ func firefoxPreferences(proxyValue, bypass string) (map[string]any, error) {
 		prefs["network.proxy.ssl"] = parsed.Hostname()
 		prefs["network.proxy.ssl_port"] = port
 		prefs["network.proxy.share_proxy_settings"] = true
-	case "socks4", "socks5":
+	case "socks4", "socks5", "socks5h":
 		prefs["network.proxy.socks"] = parsed.Hostname()
 		prefs["network.proxy.socks_port"] = port
-		if strings.EqualFold(parsed.Scheme, "socks5") {
+		if strings.EqualFold(parsed.Scheme, "socks5") || strings.EqualFold(parsed.Scheme, "socks5h") {
 			prefs["network.proxy.socks_version"] = 5
 			prefs["network.proxy.socks_remote_dns"] = true
 		} else {

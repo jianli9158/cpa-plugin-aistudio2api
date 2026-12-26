@@ -41,14 +41,15 @@ func Address(proxyURL *url.URL) string {
 	return proxyURL.Host
 }
 
-// Dialer 返回经代理建立 TCP 连接的拨号器，支持 HTTP、HTTPS CONNECT 与 SOCKS5 及其账号密码
+// Dialer 返回经代理建立 TCP 连接的拨号器，支持 HTTP、HTTPS CONNECT 与 SOCKS5/SOCKS5H 及其账号密码
 func Dialer(proxyURL *url.URL) (ContextDialer, error) {
 	direct := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
 	proxyTarget := Address(proxyURL)
-	if proxyURL.Port() == "" && strings.EqualFold(proxyURL.Scheme, "socks5") {
+	isSocks5 := strings.EqualFold(proxyURL.Scheme, "socks5") || strings.EqualFold(proxyURL.Scheme, "socks5h")
+	if proxyURL.Port() == "" && isSocks5 {
 		return nil, fmt.Errorf("SOCKS5 代理 URL 缺少端口")
 	}
-	if strings.EqualFold(proxyURL.Scheme, "socks5") {
+	if isSocks5 {
 		var auth *proxy.Auth
 		if proxyURL.User != nil {
 			password, _ := proxyURL.User.Password()

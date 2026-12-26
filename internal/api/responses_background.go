@@ -19,13 +19,20 @@ type backgroundRun struct {
 	done   chan struct{}
 }
 
-// startBackground 登记后台响应并返回不随客户端连接关闭而取消的生成 context，返回的 finish 在生成结束后调用
+// startBackground 登记后台响应并返回不随客户端连接关闭而取消、但随插件/服务生命周期关闭而取消的生成 context，返回的 finish 在生成结束后调用
 func (s *server) startBackground(r *http.Request, id string) (context.Context, func()) {
 	DetachAccessLog(r.Context())
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	var stopLifecycle func() bool
+	if s != nil && s.config.Lifecycle != nil {
+		stopLifecycle = context.AfterFunc(s.config.Lifecycle, cancel)
+	}
 	run := backgroundRun{cancel: cancel, done: make(chan struct{})}
 	s.background.Store(id, run)
 	return ctx, func() {
+		if stopLifecycle != nil {
+			stopLifecycle()
+		}
 		s.background.Delete(id)
 		cancel()
 		close(run.done)

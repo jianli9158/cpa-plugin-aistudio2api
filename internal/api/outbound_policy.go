@@ -12,8 +12,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/Mag1cFall/AIStudio2API/internal/proxydial"
 )
 
 // errOutboundBlocked marks outbound requests rejected by administrator allowlist or SSRF IP/redirect policy.
@@ -379,6 +377,15 @@ func (v outboundValidator) validateURLPolicy(rawURL string) (*url.URL, error) {
 	if err != nil {
 		return nil, err
 	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return nil, fmt.Errorf("%w: host %s is not allowed", errOutboundBlocked, parsed.Hostname())
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if err := CheckPublicIP(addr); err != nil {
+			return nil, fmt.Errorf("host %s: %w", parsed.Hostname(), err)
+		}
+	}
 	if v.requireAllowlist {
 		if v.allowlist.IsEmpty() {
 			return nil, fmt.Errorf("%w: %s outbound connections are disabled by default; configure %s to allow trusted hosts", errOutboundBlocked, v.kind, v.configKey)
@@ -390,10 +397,39 @@ func (v outboundValidator) validateURLPolicy(rawURL string) (*url.URL, error) {
 	return parsed, nil
 }
 
+func (v outboundValidator) explicitProxyURL() (*url.URL, error) {
+	if v.egressProxy == nil {
+		return nil, nil
+	}
+	proxyRaw := strings.TrimSpace(v.egressProxy())
+	if proxyRaw == "" {
+		return nil, nil
+	}
+	proxyURL, err := url.Parse(proxyRaw)
+	if err != nil || strings.TrimSpace(proxyURL.Hostname()) == "" {
+		if err == nil {
+			err = errors.New("missing proxy host")
+		}
+		return nil, fmt.Errorf("%s egress proxy: %w", v.kind, err)
+	}
+	switch strings.ToLower(proxyURL.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+		return proxyURL, nil
+	default:
+		return nil, fmt.Errorf("%s egress proxy: unsupported proxy scheme %q", v.kind, proxyURL.Scheme)
+	}
+}
+
 func (v outboundValidator) validateURL(ctx context.Context, rawURL string) (*url.URL, []netip.Addr, error) {
 	parsed, err := v.validateURLPolicy(rawURL)
 	if err != nil {
 		return nil, nil, err
+	}
+	// 显式配置了出站代理时，域名解析由代理端完成，避免宿主机在 Clash Fake-IP / DNS 污染 / 无外网 DNS 环境下误拦截。
+	if proxyURL, err := v.explicitProxyURL(); err != nil {
+		return nil, nil, err
+	} else if proxyURL != nil {
+		return parsed, nil, nil
 	}
 	ips, err := v.resolveAndCheckHost(ctx, parsed.Hostname())
 	if err != nil {
@@ -404,6 +440,8 @@ func (v outboundValidator) validateURL(ctx context.Context, rawURL string) (*url
 
 type validatedOutboundTransport struct {
 	base                 http.RoundTripper
+	proxiedBase          http.RoundTripper
+	envProxyFunc         func(*http.Request) (*url.URL, error)
 	validator            outboundValidator
 	skipRoundTripResolve bool
 }
@@ -411,6 +449,24 @@ type validatedOutboundTransport struct {
 func (t validatedOutboundTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	if request == nil || request.URL == nil {
 		return nil, fmt.Errorf("%w: missing request URL", errOutboundBlocked)
+	}
+	if t.envProxyFunc != nil && t.proxiedBase != nil {
+		if _, err := t.validator.validateURLPolicy(request.URL.String()); err != nil {
+			return nil, err
+		}
+		proxyURL, err := t.envProxyFunc(request)
+		if err != nil {
+			return nil, fmt.Errorf("%s egress proxy: %w", t.validator.kind, err)
+		}
+		if proxyURL != nil {
+			return t.proxiedBase.RoundTrip(request)
+		}
+		if !t.skipRoundTripResolve {
+			if _, _, err := t.validator.validateURL(request.Context(), request.URL.String()); err != nil {
+				return nil, err
+			}
+		}
+		return t.base.RoundTrip(request)
 	}
 	if t.skipRoundTripResolve {
 		if _, err := t.validator.validateURLPolicy(request.URL.String()); err != nil {
@@ -424,32 +480,10 @@ func (t validatedOutboundTransport) RoundTrip(request *http.Request) (*http.Resp
 	return t.base.RoundTrip(request)
 }
 
-func (v outboundValidator) activeProxyFunc() (func(*http.Request) (*url.URL, error), error) {
-	if v.egressProxy != nil {
-		if proxyRaw := strings.TrimSpace(v.egressProxy()); proxyRaw != "" {
-			proxyURL, err := url.Parse(proxyRaw)
-			if err != nil {
-				return nil, fmt.Errorf("%s egress proxy: %w", v.kind, err)
-			}
-			return http.ProxyURL(proxyURL), nil
-		}
-		return nil, nil
-	}
-	if v.envProxy {
-		return http.ProxyFromEnvironment, nil
-	}
-	return nil, nil
-}
-
-func (v outboundValidator) newTransport() (*http.Transport, error) {
+func (v outboundValidator) newDirectTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSHandshakeTimeout = 10 * time.Second
 	transport.ResponseHeaderTimeout = 30 * time.Second
-	proxyFunc, err := v.activeProxyFunc()
-	if err != nil {
-		return nil, err
-	}
-	// 由自定义 DialContext 统一完成 DNS 解析、公网 IP 校验以及代理建连，避免代理端二次 DNS 解析造成 DNS Rebinding 绕过。
 	transport.Proxy = nil
 
 	directDialer := &net.Dialer{
@@ -473,31 +507,9 @@ func (v outboundValidator) newTransport() (*http.Transport, error) {
 		if err != nil {
 			return nil, err
 		}
-		var proxyURL *url.URL
-		if proxyFunc != nil {
-			scheme := "https"
-			if port == "80" {
-				scheme = "http"
-			}
-			proxyURL, err = proxyFunc(&http.Request{URL: &url.URL{Scheme: scheme, Host: address}})
-			if err != nil {
-				return nil, fmt.Errorf("%s egress proxy: %w", v.kind, err)
-			}
-		}
-		var dialer interface {
-			DialContext(context.Context, string, string) (net.Conn, error)
-		} = directDialer
-		if proxyURL != nil {
-			pDialer, pErr := proxydial.Dialer(proxyURL)
-			if pErr != nil {
-				return nil, fmt.Errorf("%s egress proxy: %w", v.kind, pErr)
-			}
-			dialer = pDialer
-		}
 		var lastErr error
 		for _, ip := range ips {
-			// 无论直连还是经 HTTP/SOCKS 代理建连，都仅向校验后的公网 IP 字面量发起连接，彻底消除代理侧 DNS Rebinding。
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, dialErr := directDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
@@ -505,8 +517,33 @@ func (v outboundValidator) newTransport() (*http.Transport, error) {
 		}
 		return nil, lastErr
 	}
+	return transport
+}
 
-	return transport, nil
+func (v outboundValidator) newProxiedTransport(proxyFunc func(*http.Request) (*url.URL, error)) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSHandshakeTimeout = 10 * time.Second
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	// 由标准 net/http.Transport 处理 http/https/socks5/socks5h 代理协议与远端 DNS 解析，
+	// 既避免宿主机 Fake-IP / DNS 污染误判，也不对明文 HTTP 强制发 CONNECT :80。
+	transport.Proxy = proxyFunc
+	proxyDialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport.DialContext = proxyDialer.DialContext
+	return transport
+}
+
+func (v outboundValidator) newTransport() (*http.Transport, error) {
+	proxyURL, err := v.explicitProxyURL()
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL != nil {
+		return v.newProxiedTransport(http.ProxyURL(proxyURL)), nil
+	}
+	return v.newDirectTransport(), nil
 }
 
 func (v outboundValidator) newHTTPClient(timeout time.Duration, wrap func(http.RoundTripper) http.RoundTripper) (*http.Client, error) {
@@ -526,7 +563,16 @@ func (v outboundValidator) newHTTPClientWithBase(timeout time.Duration, base htt
 }
 
 func (v outboundValidator) newHTTPClientInternal(timeout time.Duration, base http.RoundTripper, wrap func(http.RoundTripper) http.RoundTripper, skipRoundTripResolve bool) *http.Client {
-	rt := http.RoundTripper(validatedOutboundTransport{base: base, validator: v, skipRoundTripResolve: skipRoundTripResolve})
+	vt := validatedOutboundTransport{
+		base:                 base,
+		validator:            v,
+		skipRoundTripResolve: skipRoundTripResolve,
+	}
+	if v.envProxy && v.egressProxy == nil && skipRoundTripResolve {
+		vt.envProxyFunc = http.ProxyFromEnvironment
+		vt.proxiedBase = v.newProxiedTransport(http.ProxyFromEnvironment)
+	}
+	rt := http.RoundTripper(vt)
 	if wrap != nil {
 		rt = wrap(rt)
 	}

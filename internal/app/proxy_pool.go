@@ -112,6 +112,6 @@ func (admin *runtimeAdmin) rebindAccount(ctx context.Context, accountID string) 
 		return errors.Join(err, lease.Release())
 	}
 	workerUpdate.Commit()
-	admin.requests.log(account.Config.Label, "WARN", "代理已改绑", "egress", redactedProxy(account.EffectiveProxy(admin.globalProxy)))
+	admin.requests.log(account.Config.Label, "WARN", "代理已改绑", "egress", redactedProxy(account.EffectiveProxy(admin.currentGlobalProxy())))
 	return lease.Release()
 }

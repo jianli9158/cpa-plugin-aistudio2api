@@ -218,6 +218,19 @@ func inspectBuild(executable string, hostOS string, allowAnyName bool) (BuildInf
 	if resolved, evalErr := filepath.EvalSymlinks(absolute); evalErr == nil && resolved != "" {
 		target = resolved
 	}
+	baseLower := strings.ToLower(filepath.Base(target))
+	if hostOS == "windows" && !strings.HasSuffix(baseLower, ".exe") {
+		return BuildInfo{}, fmt.Errorf("Windows Camoufox 可执行文件须为 .exe: %s", filepath.Base(target))
+	}
+	switch strings.TrimSuffix(baseLower, ".exe") {
+	case "crashreporter", "updater", "pingsender", "minidump-analyzer",
+		"default-browser-agent", "plugin-container", "glxtest", "vaapitest":
+		return BuildInfo{}, fmt.Errorf("路径指向附属工具而非 Camoufox 主程序: %s", filepath.Base(target))
+	}
+	switch filepath.Ext(baseLower) {
+	case ".cfg", ".ini", ".json", ".ja", ".dll", ".so", ".dylib", ".txt", ".log", ".md", ".xml", ".js", ".mjs", ".css", ".html", ".png", ".ico", ".svg", ".ttf", ".otf", ".woff", ".woff2":
+		return BuildInfo{}, fmt.Errorf("路径不是可执行程序: %s", filepath.Base(target))
+	}
 	nameOK := IsCamoufoxExecutableName(filepath.Base(absolute)) || IsCamoufoxExecutableName(filepath.Base(target))
 	appName, vendor, version, buildID, iniErr := readApplicationINI(target)
 	markers := hasCamoufoxMarkers(target)
@@ -234,22 +247,13 @@ func inspectBuild(executable string, hostOS string, allowAnyName bool) (BuildInf
 		}
 		return BuildInfo{}, fmt.Errorf("不是 Camoufox 可执行文件: %s", filepath.Base(absolute))
 	}
-	hasEngine := hasFirefoxEngineFiles(target)
-	if !metaCamoufox {
-		// 仅文件名叫 camoufox / camoufox.exe 时，必须同时存在 Firefox/Gecko 引擎文件（omni.ja / xul.dll / libxul.so / XUL / platform.ini），
-		// 否则拒绝 pip/uv/pipx 安装的 Python CLI 入口脚本（例如 Python\...\Scripts\camoufox.exe），避免误判导致启动崩溃。
-		if iniErr != nil {
-			if !nameOK || !hasEngine {
-				return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox 浏览器（缺少 application.ini 或 Gecko 引擎文件，可能为 Python CLI 包装程序）")
-			}
-		} else if appName != "" && !strings.EqualFold(appName, "camoufox") {
-			return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%s）", appName)
-		} else if !hasEngine {
-			return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox 浏览器（缺少 Gecko 引擎文件）")
-		}
+	// 所有有效 Camoufox 浏览器均必须同级（或 macOS Resources）存在 Gecko 引擎文件（omni.ja / xul.dll / libxul.so / XUL / platform.ini），
+	// 彻底拒绝 pip/uv/pipx 安装的 Python CLI 入口脚本或残缺目录。
+	if !hasFirefoxEngineFiles(target) {
+		return BuildInfo{}, fmt.Errorf("缺少 Gecko 引擎文件（omni.ja / libxul），可能为 Python CLI 包装程序或残缺安装: %s", target)
 	}
-	if iniErr != nil && !markers && !hasEngine {
-		return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%w）", iniErr)
+	if !metaCamoufox && iniErr == nil && appName != "" && !strings.EqualFold(appName, "camoufox") {
+		return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%s）", appName)
 	}
 	bare := NormalizeReleaseVersion(version)
 	major, _ := ParseFirefoxMajor(bare)

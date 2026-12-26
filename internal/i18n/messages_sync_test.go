@@ -39,8 +39,9 @@ func TestEmbeddedMessageArchivesMatchJSONSources(t *testing.T) {
 		if err != nil || closeErr != nil {
 			t.Fatalf("decompress %s: err=%v closeErr=%v", gzPath, err, closeErr)
 		}
-		if !bytes.Equal(src, got) {
-			t.Fatalf("%s out of sync with %s (src=%d bytes, gz=%d bytes)", gzPath, jsonPath, len(src), len(got))
+		normalizedSrc := bytes.ReplaceAll(src, []byte("\r\n"), []byte("\n"))
+		if !bytes.Equal(normalizedSrc, got) {
+			t.Fatalf("%s out of sync with %s (src=%d bytes, gz=%d bytes)", gzPath, jsonPath, len(normalizedSrc), len(got))
 		}
 		checked++
 	}

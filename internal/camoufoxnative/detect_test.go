@@ -385,6 +385,64 @@ func TestRejectsPythonCLIWrapperAndAcceptsGeckoEngineAndNestedCache(t *testing.T
 		t.Fatalf("expected Python CLI wrapper %s to be rejected (explicit)", wrapperPath)
 	}
 
+	// 1b. Non-browser config/helper files inside a real Camoufox install dir MUST be rejected even when application.ini/camoufox.cfg exist next to them.
+	realDir := filepath.Join(tmp, "real-camoufox-for-helper-check")
+	_ = createFakeCamoufoxInstall(t, realDir, hostOS, BuiltinRelease, struct {
+		name          string
+		bidiStealth   bool
+		withWinFonts  bool
+		nonExecutable bool
+		customExeName string
+	}{bidiStealth: true})
+	var resDir string
+	if hostOS == "darwin" {
+		resDir = filepath.Join(realDir, "Camoufox.app", "Contents", "Resources")
+	} else {
+		resDir = realDir
+	}
+	cfgFile := filepath.Join(resDir, "camoufox.cfg")
+	if err := os.WriteFile(cfgFile, []byte("// cfg\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ValidateExecutablePath(cfgFile); err == nil {
+		t.Fatalf("expected camoufox.cfg inside valid Camoufox dir to be rejected")
+	}
+	iniFile := filepath.Join(resDir, "application.ini")
+	_ = os.Chmod(iniFile, 0o755)
+	if _, _, err := ValidateExecutablePath(iniFile); err == nil {
+		t.Fatalf("expected application.ini inside valid Camoufox dir to be rejected")
+	}
+	helperName := "crashreporter"
+	if hostOS == "windows" {
+		helperName = "crashreporter.exe"
+	}
+	helperFile := filepath.Join(filepath.Dir(cfgFile), helperName)
+	if err := os.WriteFile(helperFile, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ValidateExecutablePath(helperFile); err == nil {
+		t.Fatalf("expected crashreporter helper binary inside Camoufox dir to be rejected")
+	}
+	// Windows non-.exe file check via cross-OS validator
+	winOnlyDir := filepath.Join(tmp, "win-check")
+	_ = createFakeCamoufoxInstall(t, winOnlyDir, "windows", BuiltinRelease, struct {
+		name          string
+		bidiStealth   bool
+		withWinFonts  bool
+		nonExecutable bool
+		customExeName string
+	}{})
+	winCfg := filepath.Join(winOnlyDir, "camoufox.cfg")
+	_ = os.WriteFile(winCfg, []byte("// cfg"), 0o644)
+	if _, _, err := validateExecutablePathForOS(winCfg, "windows", true); err == nil {
+		t.Fatalf("expected Windows non-.exe camoufox.cfg to be rejected")
+	}
+	winHelper := filepath.Join(winOnlyDir, "updater.exe")
+	_ = os.WriteFile(winHelper, []byte("MZ"), 0o644)
+	if _, _, err := validateExecutablePathForOS(winHelper, "windows", true); err == nil {
+		t.Fatalf("expected Windows updater.exe inside Camoufox dir to be rejected")
+	}
+
 	// 2. Real Camoufox binary packaged with Gecko engine file (omni.ja) even without application.ini -> accepted,
 	//    AND not shadowed when Scripts\camoufox comes earlier in PATH.
 	engineDir := filepath.Join(tmp, "camoufox-engine")
