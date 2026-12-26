@@ -618,23 +618,31 @@ type SchedulerPickResponse struct {
 	RejectReason string
 	// RejectCode is an optional machine-readable error code for the rejection (defaults to "auth_unavailable").
 	RejectCode string
+	// RejectHTTPStatus sets the HTTP status for a rejected selection.
+	RejectHTTPStatus int `json:",omitempty"`
+	// ExcludeCandidates lists auth IDs to skip during this selection.
+	ExcludeCandidates []string `json:",omitempty"`
 }
 
 // UnmarshalJSON supports both Go struct field names and snake_case field names.
 func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	type rawResponse struct {
-		AuthID          *string `json:"AuthID"`
-		AltAuthID       *string `json:"auth_id"`
-		DelegateBuiltin *string `json:"DelegateBuiltin"`
-		AltDelegate     *string `json:"delegate_builtin"`
-		Handled         *bool   `json:"Handled"`
-		AltHandled      *bool   `json:"handled"`
-		Reject          *bool   `json:"Reject"`
-		AltReject       *bool   `json:"reject"`
-		RejectReason    *string `json:"RejectReason"`
-		AltRejectReason *string `json:"reject_reason"`
-		RejectCode      *string `json:"RejectCode"`
-		AltRejectCode   *string `json:"reject_code"`
+		AuthID               *string  `json:"AuthID"`
+		AltAuthID            *string  `json:"auth_id"`
+		DelegateBuiltin      *string  `json:"DelegateBuiltin"`
+		AltDelegate          *string  `json:"delegate_builtin"`
+		Handled              *bool    `json:"Handled"`
+		AltHandled           *bool    `json:"handled"`
+		Reject               *bool    `json:"Reject"`
+		AltReject            *bool    `json:"reject"`
+		RejectReason         *string  `json:"RejectReason"`
+		AltRejectReason      *string  `json:"reject_reason"`
+		RejectCode           *string  `json:"RejectCode"`
+		AltRejectCode        *string  `json:"reject_code"`
+		RejectHTTPStatus     int      `json:"RejectHTTPStatus"`
+		AltRejectHTTPStatus  int      `json:"reject_http_status"`
+		ExcludeCandidates    []string `json:"ExcludeCandidates"`
+		AltExcludeCandidates []string `json:"exclude_candidates"`
 	}
 	var raw rawResponse
 	if errUnmarshal := json.Unmarshal(data, &raw); errUnmarshal != nil {
@@ -669,6 +677,14 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		r.RejectCode = *raw.RejectCode
 	} else if raw.AltRejectCode != nil {
 		r.RejectCode = *raw.AltRejectCode
+	}
+	r.RejectHTTPStatus = raw.RejectHTTPStatus
+	if r.RejectHTTPStatus == 0 {
+		r.RejectHTTPStatus = raw.AltRejectHTTPStatus
+	}
+	r.ExcludeCandidates = raw.ExcludeCandidates
+	if r.ExcludeCandidates == nil {
+		r.ExcludeCandidates = raw.AltExcludeCandidates
 	}
 	return nil
 }

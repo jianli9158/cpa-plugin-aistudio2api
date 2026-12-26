@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -803,7 +804,8 @@ func TestPrefixedModelRouteUsesProviderWhenAvailableAndApplyLiveConfigSyncsHedge
 	}
 }
 
-func TestSchedulerPickDefersToHostSessionAffinityWhenPartialPoolCooldown(t *testing.T) {
+func newSchedulerCooldownFixture(t *testing.T) (*cpa.Plugin, pluginapi.SchedulerPickRequest) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
 	t.Setenv("USERPROFILE", tmpDir)
@@ -816,9 +818,9 @@ func TestSchedulerPickDefersToHostSessionAffinityWhenPartialPoolCooldown(t *test
 	}
 
 	p := cpa.NewPlugin(nil)
-	defer func() {
+	t.Cleanup(func() {
 		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
-	}()
+	})
 
 	cfgYAML := []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n")
 	regReq, _ := json.Marshal(map[string]any{
@@ -846,9 +848,7 @@ func TestSchedulerPickDefersToHostSessionAffinityWhenPartialPoolCooldown(t *test
 		t.Fatalf("mark cooldown failed: %v", err)
 	}
 
-	// Simulate host-dispatched scheduler.pick (with SelectionIDMetadataKey set) where
-	// cooled@example.com is still passed by the host alongside healthy@example.com.
-	schedReq, _ := json.Marshal(pluginapi.SchedulerPickRequest{
+	return p, pluginapi.SchedulerPickRequest{
 		Provider: "aistudio2api",
 		Model:    "AIStudio/gemini-4-argon",
 		Options: pluginapi.SchedulerOptions{
@@ -870,7 +870,16 @@ func TestSchedulerPickDefersToHostSessionAffinityWhenPartialPoolCooldown(t *test
 				Attributes: map[string]string{"provider": "aistudio2api", "account_id": "healthy@example.com"},
 			},
 		},
-	})
+	}
+}
+
+func TestSchedulerPickDefersToHostSessionAffinityWhenPartialPoolCooldown(t *testing.T) {
+	p, req := newSchedulerCooldownFixture(t)
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	schedReq, _ := json.Marshal(req)
 	schedRes, err := p.HandleMethod(pluginabi.MethodSchedulerPick, schedReq)
 	if err != nil {
 		t.Fatalf("scheduler.pick failed: %v", err)
@@ -887,6 +896,60 @@ func TestSchedulerPickDefersToHostSessionAffinityWhenPartialPoolCooldown(t *test
 	}
 	if p.ShouldPinExecutorAccount(t.Context(), rt, "cooled@example.com", "AIStudio/gemini-4-argon") {
 		t.Fatal("expected cooled@example.com to be unpinned on cooled model so pool can fail over")
+	}
+}
+
+func TestSchedulerPickFullPoolCooldown(t *testing.T) {
+	p, req := newSchedulerCooldownFixture(t)
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := aistudio.ChannelCooldownScope(aistudio.ChannelPlayground, "gemini-4-argon")
+	if err := rt.Pool().MarkCooldownIfGeneration("healthy@example.com", scope, 1, time.Now(), time.Now().Add(time.Hour), "quota_exhausted"); err != nil {
+		t.Fatal(err)
+	}
+	pick := func(t *testing.T, req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPickResponse {
+		t.Helper()
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := p.HandleMethod(pluginabi.MethodSchedulerPick, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var resp pluginapi.SchedulerPickResponse
+		if err := json.Unmarshal(wire, &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	req.Provider = ""
+	req.Providers = []string{"aistudio2api", "backup"}
+	want := []string{req.Candidates[0].ID, req.Candidates[1].ID}
+	for _, tier := range []string{"lower", "same"} {
+		t.Run(tier+" priority backup", func(t *testing.T) {
+			mixed := req
+			if tier == "same" {
+				mixed.Candidates = append(mixed.Candidates, pluginapi.SchedulerAuthCandidate{ID: "backup.json", Provider: "backup"})
+			}
+			resp := pick(t, mixed)
+			if resp.Handled || resp.Reject || !slices.Equal(resp.ExcludeCandidates, want) {
+				t.Fatalf("expected only the cooling AI Studio credentials to be excluded, got %+v", resp)
+			}
+		})
+	}
+	req.Provider = "aistudio2api"
+	req.Providers = []string{req.Provider}
+	resp := pick(t, req)
+	if !resp.Handled || !resp.Reject || resp.RejectCode != "rate_limit_exceeded" || resp.RejectHTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("expected an AI Studio quota error, got %+v", resp)
 	}
 }
 

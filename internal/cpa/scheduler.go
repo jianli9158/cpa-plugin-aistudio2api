@@ -3,6 +3,8 @@ package cpa
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -166,18 +168,30 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 			}, nil
 		}
 
-		// If all accounts in the pool are cooling down for this model and cooldown exceeds 60s, report 429 cooldown
-		if totalEligible == 0 && !groups.EarliestCooldown.Until.IsZero() && time.Until(groups.EarliestCooldown.Until) > time.Minute {
-			rejectCode := "rate_limit_exceeded"
-			if strings.HasPrefix(groups.EarliestCooldown.Reason, aistudio.AccountRejectionKind) {
-				rejectCode = "account_unavailable"
+		if totalEligible == 0 && time.Until(groups.EarliestCooldown.Until) > time.Minute {
+			// CPA may offer only the highest priority tier in Candidates.
+			// Providers also includes routes to lower priority credentials.
+			if len(aistudioCandidates) < len(req.Candidates) || slices.ContainsFunc(req.Providers, func(provider string) bool {
+				return !isAIStudioProvider(provider)
+			}) {
+				excluded := make([]string, 0, len(aistudioCandidates))
+				for _, cand := range aistudioCandidates {
+					excluded = append(excluded, cand.ID)
+				}
+				return pluginapi.SchedulerPickResponse{ExcludeCandidates: excluded}, nil
 			}
-			return pluginapi.SchedulerPickResponse{
+			resp := pluginapi.SchedulerPickResponse{
 				Handled:      true,
 				Reject:       true,
-				RejectCode:   rejectCode,
 				RejectReason: fmt.Sprintf("all AI Studio accounts for model %s are cooling down until %s (%s)", cleanModel, groups.EarliestCooldown.Until.Format(time.RFC3339), groups.EarliestCooldown.Reason),
-			}, nil
+			}
+			if strings.HasPrefix(groups.EarliestCooldown.Reason, aistudio.AccountRejectionKind) {
+				resp.RejectCode = "account_unavailable"
+			} else {
+				resp.RejectCode = "rate_limit_exceeded"
+				resp.RejectHTTPStatus = http.StatusTooManyRequests
+			}
+			return resp, nil
 		}
 	}
 
