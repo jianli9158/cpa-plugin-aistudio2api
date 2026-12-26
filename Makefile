@@ -11,7 +11,7 @@ ifeq ($(GOOS),darwin)
 else ifeq ($(GOOS),windows)
   EXT := .dll
   SM_PLATFORM := $(GOOS)-$(GOARCH)
-  EXTLDFLAGS := -Wl,--exclude-all-symbols -Wl,--exclude-libs,ALL -Wl,$(CURDIR)/cmd/aistudio2api-plugin/exports_windows.def -Wl,--gc-sections
+  EXTLDFLAGS := -Wl,$(CURDIR)/cmd/aistudio2api-plugin/exports_windows.def -Wl,--gc-sections
 else
   EXT := .so
   EXTLDFLAGS := -Wl,--version-script=$(CURDIR)/cmd/aistudio2api-plugin/exports_linux.map -Wl,--gc-sections

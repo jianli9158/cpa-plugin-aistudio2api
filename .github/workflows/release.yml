@@ -195,7 +195,7 @@ jobs:
               fi
               LDFLAGS="-s -w -extldflags '-Wl,--version-script=${PWD}/cmd/aistudio2api-plugin/exports_linux.map -Wl,--gc-sections'"
             elif [ "${{ matrix.goos }}" = "windows" ]; then
-              LDFLAGS="-s -w -extldflags '-Wl,--exclude-all-symbols -Wl,--exclude-libs,ALL -Wl,${PWD}/cmd/aistudio2api-plugin/exports_windows.def -Wl,--gc-sections'"
+              LDFLAGS="-s -w -extldflags '-Wl,${PWD}/cmd/aistudio2api-plugin/exports_windows.def -Wl,--gc-sections'"
             fi
             go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/aistudio2api-plugin
             if [ "${{ matrix.goos }}" = "linux" ]; then
@@ -212,10 +212,13 @@ jobs:
               test -z "$BAD_GLIBC"
               CPA_PLUGIN_LIB_PATH="${PWD}/out/${LIB_NAME}" go test -v ./internal/cpa -run TestDynamicLibraryDLOpenABI
             elif [ "${{ matrix.goos }}" = "windows" ]; then
+              # Note: prebuilt libjs_static.a contains .drectve /EXPORT entries for Mozilla/SpiderMonkey symbols;
+              # verify exports_windows.def exports all 5 C ABI entrypoints cleanly and no Go internal symbols leak.
               EXPORTED_SYMS=$(llvm-readobj --coff-exports "out/${LIB_NAME}" | awk '/Name:/ { print $2 }' | sort -u)
-              echo "EXPORTED_SYMS=${EXPORTED_SYMS}"
-              EXPECTED_SYMS=$(printf '%s\n' cliproxyPluginCall cliproxyPluginFree cliproxyPluginInit cliproxyPluginShutdown cliproxy_plugin_init | sort)
-              test "$EXPORTED_SYMS" = "$EXPECTED_SYMS"
+              for sym in cliproxy_plugin_init cliproxyPluginInit cliproxyPluginCall cliproxyPluginFree cliproxyPluginShutdown; do
+                echo "$EXPORTED_SYMS" | grep -Fxq "$sym" || { echo "Missing required Windows export: $sym" >&2; exit 1; }
+              done
+              ! echo "$EXPORTED_SYMS" | grep -qE '^(_cgo|runtime\.|github\.com)'
             fi
             (cd out && zip -qr "../${ZIP_NAME}" "${LIB_NAME}")
           fi
