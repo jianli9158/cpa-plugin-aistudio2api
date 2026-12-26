@@ -349,3 +349,116 @@ func TestHomeRuntimeAndSymlinkDetection(t *testing.T) {
 		t.Fatalf("expected 159.0-beta.44 to sort ahead of 159.0-beta.9")
 	}
 }
+
+func TestRejectsPythonCLIWrapperAndAcceptsGeckoEngineAndNestedCache(t *testing.T) {
+	InvalidateDetectionCache()
+	t.Cleanup(InvalidateDetectionCache)
+
+	t.Setenv("CAMOUFOX_PATH", "")
+	t.Setenv("AISTUDIO2API_CAMOUFOX_PATH", "")
+	t.Setenv("CAMOUFOX_INSTALL_DIR", "")
+	t.Setenv("PLAYWRIGHT_BROWSERS_PATH", "")
+
+	tmp := t.TempDir()
+	hostOS := runtime.GOOS
+	exeName := "camoufox"
+	switch hostOS {
+	case "windows":
+		exeName = "camoufox.exe"
+	case "linux":
+		exeName = "camoufox-bin"
+	}
+
+	// 1. Python pip/uv CLI wrapper (e.g. Python\...\Scripts\camoufox.exe) has no application.ini or Gecko engine files -> MUST be rejected.
+	scriptsDir := filepath.Join(tmp, "Python", "pythoncore-3.14-64", "Scripts")
+	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wrapperPath := filepath.Join(scriptsDir, exeName)
+	if err := os.WriteFile(wrapperPath, []byte("#!/usr/bin/env python3\nimport click\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := validateExecutablePathForOS(wrapperPath, hostOS, false); err == nil {
+		t.Fatalf("expected Python CLI wrapper %s to be rejected (auto)", wrapperPath)
+	}
+	if _, _, err := ValidateExecutablePath(wrapperPath); err == nil {
+		t.Fatalf("expected Python CLI wrapper %s to be rejected (explicit)", wrapperPath)
+	}
+
+	// 2. Real Camoufox binary packaged with Gecko engine file (omni.ja) even without application.ini -> accepted,
+	//    AND not shadowed when Scripts\camoufox comes earlier in PATH.
+	engineDir := filepath.Join(tmp, "camoufox-engine")
+	if err := os.MkdirAll(engineDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	engineBin := filepath.Join(engineDir, exeName)
+	if err := os.WriteFile(engineBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(engineDir, "omni.ja"), []byte("PK"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := validateExecutablePathForOS(engineBin, hostOS, false); err != nil {
+		t.Fatalf("expected Camoufox binary with omni.ja engine file to be accepted, got err: %v", err)
+	}
+	t.Setenv("PATH", scriptsDir+string(os.PathListSeparator)+engineDir)
+	pathCatalog := DetectLocalInstallations(DetectOptions{})
+	foundAfterWrapper := false
+	for _, item := range pathCatalog.Installations {
+		if canonicalPathKey(item.Path, hostOS) == canonicalPathKey(wrapperPath, hostOS) {
+			t.Fatalf("Python CLI wrapper must never appear in detected installations: %+v", item)
+		}
+		if canonicalPathKey(item.Path, hostOS) == canonicalPathKey(engineBin, hostOS) {
+			foundAfterWrapper = true
+		}
+	}
+	if !foundAfterWrapper {
+		t.Fatalf("expected real Camoufox binary later in PATH not to be shadowed by Python CLI wrapper, got %+v", pathCatalog.Installations)
+	}
+
+	// 3. Nested Windows cache layout: %LOCALAPPDATA%\camoufox\camoufox\Cache\browsers\official\159.0\camoufox.exe
+	winLocal := filepath.Join(tmp, "win-local")
+	t.Setenv("LOCALAPPDATA", winLocal)
+	t.Setenv("APPDATA", filepath.Join(tmp, "win-roaming"))
+	t.Setenv("ProgramFiles", filepath.Join(tmp, "win-pf"))
+	t.Setenv("ProgramFiles(x86)", filepath.Join(tmp, "win-pf86"))
+	nestedWinDir := filepath.Join(winLocal, "camoufox", "camoufox", "Cache", "browsers", "official", "159.0")
+	nestedWinExe := createFakeCamoufoxInstall(t, nestedWinDir, "windows", BuiltinRelease, struct {
+		name          string
+		bidiStealth   bool
+		withWinFonts  bool
+		nonExecutable bool
+		customExeName string
+	}{bidiStealth: true, withWinFonts: true})
+
+	winCatalog := detectLocalInstallationsForOS(DetectOptions{}, "windows")
+	foundNested := false
+	for _, item := range winCatalog.Installations {
+		if canonicalPathKey(item.Path, "windows") == canonicalPathKey(nestedWinExe, "windows") {
+			foundNested = true
+		}
+	}
+	if !foundNested {
+		t.Fatalf("expected nested Windows cache Camoufox %s to be detected, got %+v", nestedWinExe, winCatalog.Installations)
+	}
+
+	// 4. Windows Store Python sandboxed cache path: %LOCALAPPDATA%\Packages\PythonSoftwareFoundation.Python.3.14_qbz5n2kfra8p0\LocalCache\Local\camoufox\camoufox\Cache\camoufox.exe
+	sandboxDir := filepath.Join(winLocal, "Packages", "PythonSoftwareFoundation.Python.3.14_qbz5n2kfra8p0", "LocalCache", "Local", "camoufox", "camoufox", "Cache")
+	sandboxExe := createFakeCamoufoxInstall(t, sandboxDir, "windows", "152.0.4-beta.29", struct {
+		name          string
+		bidiStealth   bool
+		withWinFonts  bool
+		nonExecutable bool
+		customExeName string
+	}{})
+	winCatalog2 := detectLocalInstallationsForOS(DetectOptions{}, "windows")
+	foundSandbox := false
+	for _, item := range winCatalog2.Installations {
+		if canonicalPathKey(item.Path, "windows") == canonicalPathKey(sandboxExe, "windows") {
+			foundSandbox = true
+		}
+	}
+	if !foundSandbox {
+		t.Fatalf("expected Windows Store sandboxed Camoufox %s to be detected, got %+v", sandboxExe, winCatalog2.Installations)
+	}
+}

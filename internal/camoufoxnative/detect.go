@@ -234,15 +234,21 @@ func inspectBuild(executable string, hostOS string, allowAnyName bool) (BuildInf
 		}
 		return BuildInfo{}, fmt.Errorf("不是 Camoufox 可执行文件: %s", filepath.Base(absolute))
 	}
+	hasEngine := hasFirefoxEngineFiles(target)
 	if !metaCamoufox {
-		if iniErr != nil || (appName != "" && !strings.EqualFold(appName, "camoufox")) {
+		// 仅文件名叫 camoufox / camoufox.exe 时，必须同时存在 Firefox/Gecko 引擎文件（omni.ja / xul.dll / libxul.so / XUL / platform.ini），
+		// 否则拒绝 pip/uv/pipx 安装的 Python CLI 入口脚本（例如 Python\...\Scripts\camoufox.exe），避免误判导致启动崩溃。
+		if iniErr != nil {
+			if !nameOK || !hasEngine {
+				return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox 浏览器（缺少 application.ini 或 Gecko 引擎文件，可能为 Python CLI 包装程序）")
+			}
+		} else if appName != "" && !strings.EqualFold(appName, "camoufox") {
 			return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%s）", appName)
+		} else if !hasEngine {
+			return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox 浏览器（缺少 Gecko 引擎文件）")
 		}
 	}
-	if iniErr != nil && !markers && !nameOK {
-		return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%w）", iniErr)
-	}
-	if iniErr != nil && !markers && allowAnyName {
+	if iniErr != nil && !markers && !hasEngine {
 		return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%w）", iniErr)
 	}
 	bare := NormalizeReleaseVersion(version)
@@ -290,6 +296,19 @@ func hasCamoufoxMarkers(executable string) bool {
 		}
 		if _, err := os.Stat(filepath.Join(rdir, "properties.json")); err == nil {
 			return true
+		}
+	}
+	return false
+}
+
+// hasFirefoxEngineFiles 检查可执行文件同级或 macOS Resources 目录中是否包含 Gecko/Firefox 引擎文件，
+// 用于区分真正的 Camoufox 浏览器与 pip/uv/pipx 安装的 Python CLI 入口（Scripts/camoufox.exe）。
+func hasFirefoxEngineFiles(executable string) bool {
+	for _, rdir := range camoufoxResourceDirs(executable) {
+		for _, marker := range []string{"omni.ja", "xul.dll", "libxul.so", "XUL", "platform.ini"} {
+			if info, err := os.Stat(filepath.Join(rdir, marker)); err == nil && !info.IsDir() {
+				return true
+			}
 		}
 	}
 	return false
@@ -626,16 +645,25 @@ func detectLocalInstallationsForOS(opts DetectOptions, hostOS string) LocalCatal
 		_ = addCandidate(appDir, "app_dir", false)
 	}
 
-	// 7. Python camoufox 默认缓存目录（platformdirs.user_cache_dir("camoufox")）与 Playwright 缓存目录
+	// 7. Python camoufox / camoufox-js 默认缓存目录（含 versions/、browsers/、browsers/official/ 等嵌套目录及 Windows Store Python 沙箱缓存）
 	for _, dir := range camoufoxDefaultCacheDirs(hostOS) {
 		scanSubdirs(dir, "camoufox_cache")
 		scanSubdirs(filepath.Join(dir, "versions"), "camoufox_cache")
+		browsersDir := filepath.Join(dir, "browsers")
+		scanSubdirs(browsersDir, "camoufox_cache")
+		if entries, err := os.ReadDir(browsersDir); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
+					scanSubdirs(filepath.Join(browsersDir, entry.Name()), "camoufox_cache")
+				}
+			}
+		}
 	}
 	for _, dir := range playwrightDefaultCacheDirs(hostOS) {
 		scanSubdirs(dir, "playwright_cache")
 	}
 
-	// 8. 系统 PATH
+	// 8. 系统 PATH（遍历 PATH 全目录，避免 Python Scripts\camoufox.exe 等 CLI 包装程序排在前面时遮蔽后面的真实 Camoufox 浏览器）
 	var binNames []string
 	switch hostOS {
 	case "windows":
@@ -644,6 +672,18 @@ func detectLocalInstallationsForOS(opts DetectOptions, hostOS string) LocalCatal
 		binNames = []string{"camoufox-bin", "camoufox"}
 	default:
 		binNames = []string{"camoufox"}
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		for _, name := range binNames {
+			candidate := filepath.Join(dir, name)
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				_ = addCandidate(candidate, "path", false)
+			}
+		}
 	}
 	for _, name := range binNames {
 		if found, err := exec.LookPath(name); err == nil && found != "" {
@@ -883,7 +923,26 @@ func camoufoxDefaultCacheDirs(hostOS string) []string {
 				dirs = append(dirs,
 					filepath.Join(root, "camoufox", "camoufox", "Cache"),
 					filepath.Join(root, "camoufox", "Cache"),
+					filepath.Join(root, "camoufox"),
 				)
+			}
+		}
+		// 兼容 Microsoft Store 版 Python 沙箱重定向写入的 LocalCache\Local\camoufox 路径
+		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+			if pkgEntries, err := os.ReadDir(filepath.Join(local, "Packages")); err == nil {
+				for _, entry := range pkgEntries {
+					if !entry.IsDir() {
+						continue
+					}
+					if strings.HasPrefix(strings.ToLower(entry.Name()), "pythonsoftwarefoundation.python.") {
+						sandboxBase := filepath.Join(local, "Packages", entry.Name(), "LocalCache", "Local", "camoufox")
+						dirs = append(dirs,
+							filepath.Join(sandboxBase, "camoufox", "Cache"),
+							filepath.Join(sandboxBase, "Cache"),
+							sandboxBase,
+						)
+					}
+				}
 			}
 		}
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
