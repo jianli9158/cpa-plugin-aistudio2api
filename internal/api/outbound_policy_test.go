@@ -560,6 +560,22 @@ func TestOutboundProxyDelegatesDNSAndBlocksLiteralPrivateIPs(t *testing.T) {
 		"http://localhost:8317/v0/management/config",
 		"http://sub.localhost/secret",
 		"http://[::1]:8080/secret",
+		// Non-standard IPv4 literals (inet_aton / WHATWG forms) that proxies may resolve to loopback/metadata
+		"http://2130706433/",
+		"http://2852039166/latest/meta-data/",
+		"http://127.1:8317/",
+		"http://10.1/",
+		"http://0177.0.0.1/",
+		"http://0x7f000001/",
+		"http://0x7f.1/",
+		// Internal / reserved hostnames
+		"http://metadata.google.internal/computeMetadata/v1/",
+		"http://service.local/",
+		"http://router.home.arpa/",
+		"http://ip6-localhost/",
+		"http://ip6-loopback/",
+		"http://metadata/",
+		"http://instance-data/",
 	} {
 		breq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, blockedURL, nil)
 		bresp, berr := rmClient.Do(breq)
@@ -569,6 +585,69 @@ func TestOutboundProxyDelegatesDNSAndBlocksLiteralPrivateIPs(t *testing.T) {
 		if !errors.Is(berr, errOutboundBlocked) {
 			t.Errorf("proxied request to %q = %v, want errOutboundBlocked", blockedURL, berr)
 		}
+	}
+
+	// 2b. Standard public IPv4 literal MUST remain allowed by validateURLPolicy.
+	if _, err := rmProxyValidator.validateURLPolicy("https://93.184.216.34/media.png"); err != nil {
+		t.Fatalf("expected standard public IPv4 literal to pass validateURLPolicy, got %v", err)
+	}
+
+	// 2c. Per-request envProxy respects NO_PROXY and scheme splitting when explicit egressProxy returns "".
+	proxyURL, err := url.Parse(proxyServer.URL)
+	if err != nil {
+		t.Fatalf("parse proxyServer.URL: %v", err)
+	}
+	envValidator := outboundValidator{
+		kind:             "mcp",
+		configKey:        "allowed_mcp_hosts",
+		allowlist:        ParseOutboundAllowlist("http://proxied.example:8080, http://direct-noproxy.example:8080"),
+		requireAllowlist: true,
+		egressProxy:      func() string { return "" },
+		envProxy:         true,
+		envProxyFunc: func(r *http.Request) (*url.URL, error) {
+			if r != nil && r.URL != nil && r.URL.Hostname() == "proxied.example" {
+				return proxyURL, nil
+			}
+			return nil, nil
+		},
+		lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+			// Simulate NO_PROXY direct host resolving to private IP (must be blocked),
+			// while proxied host resolving to Clash Fake-IP (must be allowed via proxy).
+			if host == "direct-noproxy.example" {
+				return []netip.Addr{netip.MustParseAddr("10.0.0.5")}, nil
+			}
+			return []netip.Addr{netip.MustParseAddr("198.18.0.22")}, nil
+		},
+	}
+	// validateURL for proxied host skips local DNS (Fake-IP allowed via envProxy)
+	if _, _, err := envValidator.validateURL(t.Context(), "http://proxied.example:8080/mcp"); err != nil {
+		t.Fatalf("expected env-proxied host to bypass local Fake-IP check, got %v", err)
+	}
+	// validateURL for NO_PROXY direct host still runs local DNS & blocks private IP
+	if _, _, err := envValidator.validateURL(t.Context(), "http://direct-noproxy.example:8080/mcp"); !errors.Is(err, errOutboundBlocked) {
+		t.Fatalf("expected NO_PROXY direct private host to be blocked, got %v", err)
+	}
+	envClient, err := envValidator.newHTTPClient(0, nil)
+	if err != nil {
+		t.Fatalf("envValidator.newHTTPClient: %v", err)
+	}
+	defer envClient.CloseIdleConnections()
+	envReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://proxied.example:8080/mcp", nil)
+	envResp, err := envClient.Do(envReq)
+	if err != nil {
+		t.Fatalf("env-proxied request failed: %v", err)
+	}
+	envResp.Body.Close()
+	if gotHost != "proxied.example:8080" {
+		t.Fatalf("expected env-proxied request to reach proxy for proxied.example:8080, got %q", gotHost)
+	}
+	noProxyReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://direct-noproxy.example:8080/mcp", nil)
+	noProxyResp, noProxyErr := envClient.Do(noProxyReq)
+	if noProxyResp != nil {
+		noProxyResp.Body.Close()
+	}
+	if !errors.Is(noProxyErr, errOutboundBlocked) {
+		t.Fatalf("expected NO_PROXY direct target resolving to 10.0.0.5 to be blocked, got %v", noProxyErr)
 	}
 
 	// 3. socks5h:// proxy URL is accepted by explicitProxyURL / newTransport.

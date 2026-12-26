@@ -81,3 +81,34 @@ func TestWaitForDevToolsActivePortWithGrace_DirectChildReady(t *testing.T) {
 		t.Fatalf("expected port=61234, detached=false, got port=%d detached=%v", port, detached)
 	}
 }
+
+func TestPrepareChromeProxyArgNormalizesSocks5h(t *testing.T) {
+	got, stop, err := prepareChromeProxyArg("socks5h://127.0.0.1:1080")
+	if err != nil {
+		t.Fatalf("prepareChromeProxyArg(socks5h): %v", err)
+	}
+	if stop != nil {
+		stop()
+		t.Fatalf("expected no relay for unauthenticated socks5h")
+	}
+	if got != "socks5://127.0.0.1:1080" {
+		t.Fatalf("expected socks5://127.0.0.1:1080, got %q", got)
+	}
+
+	gotHTTP, stopHTTP, err := prepareChromeProxyArg("http://127.0.0.1:7890")
+	if err != nil || stopHTTP != nil || gotHTTP != "http://127.0.0.1:7890" {
+		t.Fatalf("unexpected plain http proxy result: got=%q stop=%v err=%v", gotHTTP, stopHTTP != nil, err)
+	}
+
+	gotAuth, stopAuth, err := prepareChromeProxyArg("socks5h://user:pass@127.0.0.1:1080")
+	if err != nil {
+		t.Fatalf("prepareChromeProxyArg(auth socks5h): %v", err)
+	}
+	if stopAuth == nil {
+		t.Fatalf("expected local relay for authenticated socks5h")
+	}
+	defer stopAuth()
+	if !strings.HasPrefix(gotAuth, "socks5://127.0.0.1:") {
+		t.Fatalf("expected local socks5 relay url, got %q", gotAuth)
+	}
+}

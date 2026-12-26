@@ -18,17 +18,26 @@ func systemProxy() string {
 	return osProxy()
 }
 
+func withDefaultProxyScheme(address, defaultScheme string) string {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return ""
+	}
+	if strings.Contains(address, "://") {
+		return address
+	}
+	return defaultScheme + "://" + address
+}
+
 // windowsProxyURL 把 Windows ProxyServer 的 host:port 或按协议分列的写法转换为代理 URL，依次取 https、http 与 socks
 func windowsProxyURL(server string) string {
 	server = strings.TrimSpace(server)
 	if server == "" {
 		return ""
 	}
-	if !strings.Contains(server, "=") {
-		if strings.Contains(server, "://") {
-			return server
-		}
-		return "http://" + server
+	// 仅当分列键名不含 "://" 时才按 scheme=host:port 拆分，避免把完整 URL 中的查询参数 "=" 误拆。
+	if !strings.Contains(server, "=") || strings.Contains(strings.SplitN(server, "=", 2)[0], "://") {
+		return withDefaultProxyScheme(strings.TrimSuffix(server, ";"), "http")
 	}
 	entries := make(map[string]string)
 	for _, item := range strings.Split(server, ";") {
@@ -38,11 +47,11 @@ func windowsProxyURL(server string) string {
 	}
 	for _, name := range []string{"https", "http"} {
 		if address := entries[name]; address != "" {
-			return "http://" + address
+			return withDefaultProxyScheme(address, "http")
 		}
 	}
 	if address := entries["socks"]; address != "" {
-		return "socks5://" + address
+		return withDefaultProxyScheme(address, "socks5")
 	}
 	return ""
 }

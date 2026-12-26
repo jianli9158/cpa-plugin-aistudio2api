@@ -150,6 +150,9 @@ func validateExecutablePathForOS(raw string, hostOS string, allowAnyName bool) (
 	if err != nil {
 		return "", BuildInfo{}, err
 	}
+	if build.Path != "" {
+		return build.Path, build, nil
+	}
 	return executable, build, nil
 }
 
@@ -218,13 +221,21 @@ func inspectBuild(executable string, hostOS string, allowAnyName bool) (BuildInf
 	if resolved, evalErr := filepath.EvalSymlinks(absolute); evalErr == nil && resolved != "" {
 		target = resolved
 	}
+	// 兼容 Linux/macOS 系统包管理器在 /usr/bin/camoufox 安装的非 Python POSIX shell 包装脚本（例如 exec /opt/camoufox/camoufox "$@"）
+	if hostOS != "windows" && !hasFirefoxEngineFiles(target) {
+		if wrapped := resolvePOSIXWrapperTarget(target); wrapped != "" {
+			target = wrapped
+		}
+	}
 	baseLower := strings.ToLower(filepath.Base(target))
 	if hostOS == "windows" && !strings.HasSuffix(baseLower, ".exe") {
 		return BuildInfo{}, fmt.Errorf("Windows Camoufox 可执行文件须为 .exe: %s", filepath.Base(target))
 	}
 	switch strings.TrimSuffix(baseLower, ".exe") {
 	case "crashreporter", "updater", "pingsender", "minidump-analyzer",
-		"default-browser-agent", "plugin-container", "glxtest", "vaapitest":
+		"default-browser-agent", "plugin-container", "glxtest", "vaapitest",
+		"private_browsing", "nmhproxy", "maintenanceservice",
+		"maintenanceservice_installer", "notificationserver", "helper", "crashhelper":
 		return BuildInfo{}, fmt.Errorf("路径指向附属工具而非 Camoufox 主程序: %s", filepath.Base(target))
 	}
 	switch filepath.Ext(baseLower) {
@@ -246,6 +257,14 @@ func inspectBuild(executable string, hostOS string, allowAnyName bool) (BuildInf
 			return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（检测到 %s，缺少 Camoufox 特征文件）", appName)
 		}
 		return BuildInfo{}, fmt.Errorf("不是 Camoufox 可执行文件: %s", filepath.Base(absolute))
+	}
+	// 若目录中已存在标准 Camoufox 主程序但显式路径指向同目录其他二进制（如未知附属工具），拒绝误选。
+	if allowAnyName && !nameOK {
+		if siblingMain, siblingErr := resolveExecutableInDir(filepath.Dir(target), hostOS); siblingErr == nil && siblingMain != "" {
+			if canonicalPathKey(siblingMain, hostOS) != canonicalPathKey(target, hostOS) {
+				return BuildInfo{}, fmt.Errorf("路径指向附属文件而非同目录 Camoufox 主程序（应使用 %s）", siblingMain)
+			}
+		}
 	}
 	// 所有有效 Camoufox 浏览器均必须同级（或 macOS Resources）存在 Gecko 引擎文件（omni.ja / xul.dll / libxul.so / XUL / platform.ini），
 	// 彻底拒绝 pip/uv/pipx 安装的 Python CLI 入口脚本或残缺目录。
@@ -303,6 +322,54 @@ func hasCamoufoxMarkers(executable string) bool {
 		}
 	}
 	return false
+}
+
+// resolvePOSIXWrapperTarget 解析 Linux/macOS 系统包（如 /usr/bin/camoufox）安装的 POSIX shell 包装脚本，
+// 提取其中指向真实 Camoufox 二进制的绝对路径；严格忽略 Python 脚本与超长文件。
+func resolvePOSIXWrapperTarget(scriptPath string) string {
+	info, err := os.Stat(scriptPath)
+	if err != nil || info.IsDir() || info.Size() <= 2 || info.Size() > 16*1024 {
+		return ""
+	}
+	raw, err := os.ReadFile(scriptPath)
+	if err != nil || len(raw) < 3 || raw[0] != '#' || raw[1] != '!' {
+		return ""
+	}
+	firstLine := string(raw)
+	if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {
+		firstLine = firstLine[:nl]
+	}
+	shebangLower := strings.ToLower(firstLine)
+	if strings.Contains(shebangLower, "python") {
+		return ""
+	}
+	if !strings.Contains(shebangLower, "sh") && !strings.Contains(shebangLower, "bash") && !strings.Contains(shebangLower, "zsh") {
+		return ""
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		for _, field := range strings.Fields(line) {
+			token := strings.Trim(field, `"'`)
+			if !strings.HasPrefix(token, "/") {
+				continue
+			}
+			base := strings.ToLower(filepath.Base(token))
+			if !IsCamoufoxExecutableName(base) {
+				continue
+			}
+			if st, statErr := os.Stat(token); statErr == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+				if resolved, evalErr := filepath.EvalSymlinks(token); evalErr == nil && resolved != "" {
+					return resolved
+				}
+				return token
+			}
+		}
+	}
+	return ""
 }
 
 // hasFirefoxEngineFiles 检查可执行文件同级或 macOS Resources 目录中是否包含 Gecko/Firefox 引擎文件，

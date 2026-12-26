@@ -107,3 +107,57 @@ func TestRelayAuthenticatedUpstream(t *testing.T) {
 		_ = relay.Close()
 	}
 }
+
+// TestConnectDialerPreservesCoalescedTunnelBytes 验证代理将 200 响应与上游首包数据合包发送时，bufio.Reader 预读的尾随字节不会丢失
+func TestConnectDialerPreservesCoalescedTunnelBytes(t *testing.T) {
+	proxyListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyListener.Close()
+
+	const expectedBanner = "SSH-2.0-coalesced-banner\r\n"
+	go func() {
+		conn, acceptErr := proxyListener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		_, readErr := http.ReadRequest(bufio.NewReader(conn))
+		if readErr != nil {
+			return
+		}
+		// 单次 Write 将 CONNECT 200 响应头与上游首个数据包合包发回
+		_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n" + expectedBanner))
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(conn, buf); err == nil {
+			_, _ = conn.Write(buf)
+		}
+	}()
+
+	d, err := Dialer(&url.URL{Scheme: "http", Host: proxyListener.Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := d.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	banner := make([]byte, len(expectedBanner))
+	if _, err := io.ReadFull(conn, banner); err != nil {
+		t.Fatalf("reading coalesced tunnel bytes failed: %v", err)
+	}
+	if string(banner) != expectedBanner {
+		t.Fatalf("coalesced bytes corrupted: got %q, want %q", string(banner), expectedBanner)
+	}
+	if _, err := conn.Write([]byte("pong")); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 4)
+	if _, err := io.ReadFull(conn, reply); err != nil || string(reply) != "pong" {
+		t.Fatalf("follow-up echo got %q, err=%v", string(reply), err)
+	}
+}

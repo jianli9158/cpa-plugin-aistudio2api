@@ -335,7 +335,62 @@ type outboundValidator struct {
 	maxRedirects     int
 	egressProxy      func() string
 	envProxy         bool
+	envProxyFunc     func(*http.Request) (*url.URL, error)
 	lookupIP         func(ctx context.Context, host string) ([]netip.Addr, error)
+}
+
+func (v outboundValidator) resolveEnvProxyFunc() func(*http.Request) (*url.URL, error) {
+	if !v.envProxy {
+		return nil
+	}
+	if v.envProxyFunc != nil {
+		return v.envProxyFunc
+	}
+	return http.ProxyFromEnvironment
+}
+
+func isBlockedSpecialHostname(host string) bool {
+	switch host {
+	case "localhost", "localdomain", "ip6-localhost", "ip6-loopback", "metadata", "instance-data":
+		return true
+	}
+	for _, suffix := range []string{".localhost", ".local", ".localdomain", ".internal", ".home.arpa"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	// RFC 1123 / IANA 禁止纯数字或 0x 十六进制末级标签（TLD）；
+	// 在 netip.ParseAddr 未命中标准 IP 之后，末级标签全为数字或 0x 十六进制的主机名
+	//（如 127.1、2130706433、0177.0.0.1、0x7f000001、0x7f.1）一律按非标准 IPv4 字面量拦截。
+	lastLabel := host
+	if idx := strings.LastIndexByte(host, '.'); idx >= 0 {
+		lastLabel = host[idx+1:]
+	}
+	return isNumericOrHexLabel(lastLabel)
+}
+
+func isNumericOrHexLabel(label string) bool {
+	if label == "" {
+		return false
+	}
+	if strings.HasPrefix(label, "0x") || strings.HasPrefix(label, "0X") {
+		if len(label) == 2 {
+			return false
+		}
+		for i := 2; i < len(label); i++ {
+			c := label[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(label); i++ {
+		if label[i] < '0' || label[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (v outboundValidator) resolveAndCheckHost(ctx context.Context, rawHost string) ([]netip.Addr, error) {
@@ -378,12 +433,16 @@ func (v outboundValidator) validateURLPolicy(rawURL string) (*url.URL, error) {
 		return nil, err
 	}
 	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return nil, fmt.Errorf("%w: host %s is not allowed", errOutboundBlocked, parsed.Hostname())
-	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if err := CheckPublicIP(addr); err != nil {
 			return nil, fmt.Errorf("host %s: %w", parsed.Hostname(), err)
+		}
+	} else {
+		if isBlockedSpecialHostname(host) {
+			return nil, fmt.Errorf("%w: host %s is not allowed", errOutboundBlocked, parsed.Hostname())
+		}
+		if strings.Contains(host, ":") || !isValidHostname(host) {
+			return nil, fmt.Errorf("%w: invalid url host %q", errOutboundBlocked, parsed.Hostname())
 		}
 	}
 	if v.requireAllowlist {
@@ -431,6 +490,13 @@ func (v outboundValidator) validateURL(ctx context.Context, rawURL string) (*url
 	} else if proxyURL != nil {
 		return parsed, nil, nil
 	}
+	if envProxy := v.resolveEnvProxyFunc(); envProxy != nil {
+		if proxyURL, err := envProxy(&http.Request{URL: parsed}); err != nil {
+			return nil, nil, fmt.Errorf("%s egress proxy: %w", v.kind, err)
+		} else if proxyURL != nil {
+			return parsed, nil, nil
+		}
+	}
 	ips, err := v.resolveAndCheckHost(ctx, parsed.Hostname())
 	if err != nil {
 		return nil, nil, err
@@ -444,6 +510,18 @@ type validatedOutboundTransport struct {
 	envProxyFunc         func(*http.Request) (*url.URL, error)
 	validator            outboundValidator
 	skipRoundTripResolve bool
+}
+
+func (t validatedOutboundTransport) CloseIdleConnections() {
+	type closeIdler interface {
+		CloseIdleConnections()
+	}
+	if c, ok := t.base.(closeIdler); ok {
+		c.CloseIdleConnections()
+	}
+	if c, ok := t.proxiedBase.(closeIdler); ok {
+		c.CloseIdleConnections()
+	}
 }
 
 func (t validatedOutboundTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -568,9 +646,11 @@ func (v outboundValidator) newHTTPClientInternal(timeout time.Duration, base htt
 		validator:            v,
 		skipRoundTripResolve: skipRoundTripResolve,
 	}
-	if v.envProxy && v.egressProxy == nil && skipRoundTripResolve {
-		vt.envProxyFunc = http.ProxyFromEnvironment
-		vt.proxiedBase = v.newProxiedTransport(http.ProxyFromEnvironment)
+	if envProxy := v.resolveEnvProxyFunc(); envProxy != nil && skipRoundTripResolve {
+		if explicit, err := v.explicitProxyURL(); err == nil && explicit == nil {
+			vt.envProxyFunc = envProxy
+			vt.proxiedBase = v.newProxiedTransport(envProxy)
+		}
 	}
 	rt := http.RoundTripper(vt)
 	if wrap != nil {

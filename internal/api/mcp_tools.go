@@ -73,6 +73,12 @@ type mcpHeaderTransport struct {
 	headers map[string]string
 }
 
+func (t mcpHeaderTransport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
 func (t mcpHeaderTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	request = request.Clone(request.Context())
 	if !sameURLOrigin(request.URL, t.origin) {
@@ -106,6 +112,7 @@ func (s *server) mcpOutboundValidator() outboundValidator {
 		allowRedirects:   true,
 		maxRedirects:     5,
 		egressProxy:      egressProxy,
+		envProxy:         true,
 	}
 }
 
@@ -328,6 +335,9 @@ func (c *mcpClient) close() {
 				_ = resp.Body.Close()
 			}
 		}
+	}
+	if c.http != nil {
+		c.http.CloseIdleConnections()
 	}
 	if c.transport != nil {
 		c.transport.CloseIdleConnections()

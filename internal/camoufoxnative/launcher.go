@@ -590,11 +590,11 @@ func windowsFontconfig(executablePath string, profile string) (string, error) {
 	return path, nil
 }
 
-// browserProxy 为带账号密码的代理启动本机 SOCKS5 中转，返回浏览器使用的无认证代理 URL
+// browserProxy 为带账号密码或外层 TLS（https://）的代理启动本机 SOCKS5 中转，返回浏览器使用的无认证代理 URL
 func browserProxy(value string) (*proxydial.Relay, string, error) {
 	value = strings.TrimSpace(value)
 	parsed, err := url.Parse(value)
-	if value == "" || err != nil || parsed.User == nil {
+	if value == "" || err != nil || (parsed.User == nil && !strings.EqualFold(parsed.Scheme, "https")) {
 		return nil, value, nil
 	}
 	relay, err := proxydial.StartRelay(parsed)

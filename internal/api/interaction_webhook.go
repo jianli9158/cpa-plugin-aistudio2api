@@ -60,6 +60,7 @@ func (s *server) webhookOutboundValidator() outboundValidator {
 		requireAllowlist: true,
 		allowRedirects:   false,
 		egressProxy:      egressProxy,
+		envProxy:         true,
 	}
 }
 
@@ -132,6 +133,7 @@ func (s *server) deliverInteractionWebhook(uri, messageID string, body []byte) {
 				}
 			}
 			cancel()
+			client.CloseIdleConnections()
 			transport.CloseIdleConnections()
 			if reqErr == nil {
 				if doErr == nil && statusCode/100 == 2 {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -618,6 +619,21 @@ func (manager *runtimeManager) egressProxy() string {
 		return proxies[0]
 	}
 	return systemProxy()
+}
+
+// explicitOrOSProxy 仅返回用户显式配置的 PROXY 或操作系统注册表代理，不提前抢占环境变量代理，
+// 使 outboundValidator 可按每个请求的真实目标 URL 通过 http.ProxyFromEnvironment 遵守 HTTP_PROXY / HTTPS_PROXY / NO_PROXY。
+func (manager *runtimeManager) explicitOrOSProxy() string {
+	manager.mu.RLock()
+	raw := manager.activeManagement.Proxy
+	if manager.overrides.proxy != nil && strings.TrimSpace(*manager.overrides.proxy) != "" {
+		raw = *manager.overrides.proxy
+	}
+	manager.mu.RUnlock()
+	if proxies := config.ProxyList(raw); len(proxies) > 0 {
+		return proxies[0]
+	}
+	return osProxy()
 }
 
 // Status 返回当前生成服务状态

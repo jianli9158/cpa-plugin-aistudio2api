@@ -115,6 +115,30 @@ type NativeLoginDriver struct {
 var _ IsolatedLoginDriver = (*NativeLoginDriver)(nil)
 var _ AccountVerifyDriver = (*NativeLoginDriver)(nil)
 
+func prepareChromeProxyArg(raw string) (string, func(), error) {
+	proxy := strings.TrimSpace(raw)
+	if proxy == "" {
+		return "", nil, nil
+	}
+	parsedProxy, err := url.Parse(proxy)
+	if err != nil {
+		return "", nil, err
+	}
+	if parsedProxy.User != nil {
+		relay, relayErr := proxydial.StartRelay(parsedProxy)
+		if relayErr != nil {
+			return "", nil, relayErr
+		}
+		return "socks5://" + relay.Addr().String(), func() { _ = relay.Close() }, nil
+	}
+	if strings.EqualFold(parsedProxy.Scheme, "socks5h") {
+		// Chromium --proxy-server 仅识别 socks5://（默认即远端 DNS），传入 socks5h:// 会报 ERR_NO_SUPPORTED_PROXIES。
+		parsedProxy.Scheme = "socks5"
+		return parsedProxy.String(), nil, nil
+	}
+	return proxy, nil, nil
+}
+
 func NewNativeLoginDriver(browserPath string, timeout time.Duration) (*NativeLoginDriver, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
@@ -256,20 +280,13 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 		"--no-default-browser-check",
 		"--new-window",
 	}
-	if proxy := strings.TrimSpace(request.Proxy); proxy != "" {
-		parsedProxy, parseErr := url.Parse(proxy)
-		if parseErr != nil {
-			return IsolatedLoginResult{}, fmt.Errorf("解析登录代理失败: %w", parseErr)
+	if proxyArg, stopProxy, proxyErr := prepareChromeProxyArg(request.Proxy); proxyErr != nil {
+		return IsolatedLoginResult{}, fmt.Errorf("准备登录代理失败: %w", proxyErr)
+	} else if proxyArg != "" {
+		if stopProxy != nil {
+			defer stopProxy()
 		}
-		if parsedProxy.User != nil {
-			relay, relayErr := proxydial.StartRelay(parsedProxy)
-			if relayErr != nil {
-				return IsolatedLoginResult{}, fmt.Errorf("启动登录代理中转失败: %w", relayErr)
-			}
-			defer relay.Close()
-			proxy = "socks5://" + relay.Addr().String()
-		}
-		args = append(args, "--proxy-server="+proxy)
+		args = append(args, "--proxy-server="+proxyArg)
 	}
 	if locale := strings.TrimSpace(request.Locale); locale != "" {
 		args = append(args, "--lang="+locale)
@@ -806,20 +823,13 @@ func (d *NativeLoginDriver) Verify(ctx context.Context, request AccountVerifyReq
 		"--no-default-browser-check",
 		"--new-window",
 	}
-	if proxy := strings.TrimSpace(request.Proxy); proxy != "" {
-		parsedProxy, parseErr := url.Parse(proxy)
-		if parseErr != nil {
-			return true, fmt.Errorf("解析验证代理失败: %w", parseErr)
+	if proxyArg, stopProxy, proxyErr := prepareChromeProxyArg(request.Proxy); proxyErr != nil {
+		return true, fmt.Errorf("准备验证代理失败: %w", proxyErr)
+	} else if proxyArg != "" {
+		if stopProxy != nil {
+			defer stopProxy()
 		}
-		if parsedProxy.User != nil {
-			relay, relayErr := proxydial.StartRelay(parsedProxy)
-			if relayErr != nil {
-				return true, fmt.Errorf("启动验证代理中转失败: %w", relayErr)
-			}
-			defer relay.Close()
-			proxy = "socks5://" + relay.Addr().String()
-		}
-		args = append(args, "--proxy-server="+proxy)
+		args = append(args, "--proxy-server="+proxyArg)
 	}
 	if locale := strings.TrimSpace(request.Locale); locale != "" {
 		args = append(args, "--lang="+locale)

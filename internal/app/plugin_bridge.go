@@ -82,7 +82,7 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config) (*PluginRuntime, e
 		SearchSettings:      mgr.searchSettings,
 		FileSharing:         mgr.fileSharing,
 		WaitLaunch:          mgr.WaitLaunch,
-		EgressProxy:         mgr.egressProxy,
+		EgressProxy:         mgr.explicitOrOSProxy,
 		AllowedMCPHosts:     mgr.allowedMCPHosts,
 		AllowedWebhookHosts: mgr.allowedWebhookHosts,
 		Lifecycle:           ctx,

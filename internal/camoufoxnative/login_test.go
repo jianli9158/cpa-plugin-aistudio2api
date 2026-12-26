@@ -425,3 +425,26 @@ func TestBiDiVerifyInjectsCookiesAndPollsUntilVerified(t *testing.T) {
 		t.Fatalf("unexpected verify steps: %v", steps)
 	}
 }
+
+func TestBrowserProxyRelaysUnauthenticatedHTTPSProxy(t *testing.T) {
+	relay, proxyURL, err := browserProxy("https://proxy.example.com:8443")
+	if err != nil {
+		t.Fatalf("browserProxy(https): %v", err)
+	}
+	if relay == nil {
+		t.Fatalf("expected local SOCKS5 relay for unauthenticated https:// proxy")
+	}
+	defer func() { _ = relay.Close() }()
+	if !strings.HasPrefix(proxyURL, "socks5://127.0.0.1:") {
+		t.Fatalf("expected local socks5 relay URL, got %q", proxyURL)
+	}
+
+	plainRelay, plainURL, err := browserProxy("http://127.0.0.1:7890")
+	if err != nil || plainRelay != nil || plainURL != "http://127.0.0.1:7890" {
+		t.Fatalf("expected plain http proxy passthrough, got relay=%v url=%q err=%v", plainRelay != nil, plainURL, err)
+	}
+	socksRelay, socksURL, err := browserProxy("socks5h://127.0.0.1:1080")
+	if err != nil || socksRelay != nil || socksURL != "socks5h://127.0.0.1:1080" {
+		t.Fatalf("expected plain socks5h proxy passthrough, got relay=%v url=%q err=%v", socksRelay != nil, socksURL, err)
+	}
+}

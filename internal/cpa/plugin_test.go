@@ -1692,8 +1692,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.3.7" {
-		t.Fatalf("expected plugin version 1.3.7, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.3.8" {
+		t.Fatalf("expected plugin version 1.3.8, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {

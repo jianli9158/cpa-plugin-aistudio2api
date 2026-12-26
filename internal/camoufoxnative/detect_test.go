@@ -437,10 +437,58 @@ func TestRejectsPythonCLIWrapperAndAcceptsGeckoEngineAndNestedCache(t *testing.T
 	if _, _, err := validateExecutablePathForOS(winCfg, "windows", true); err == nil {
 		t.Fatalf("expected Windows non-.exe camoufox.cfg to be rejected")
 	}
-	winHelper := filepath.Join(winOnlyDir, "updater.exe")
-	_ = os.WriteFile(winHelper, []byte("MZ"), 0o644)
-	if _, _, err := validateExecutablePathForOS(winHelper, "windows", true); err == nil {
-		t.Fatalf("expected Windows updater.exe inside Camoufox dir to be rejected")
+	for _, aux := range []string{
+		"updater.exe",
+		"private_browsing.exe",
+		"nmhproxy.exe",
+		"maintenanceservice.exe",
+		"maintenanceservice_installer.exe",
+		"notificationserver.exe",
+		"helper.exe",
+		"unknown_tool.exe",
+	} {
+		winHelper := filepath.Join(winOnlyDir, aux)
+		_ = os.WriteFile(winHelper, []byte("MZ"), 0o644)
+		if _, _, err := validateExecutablePathForOS(winHelper, "windows", true); err == nil {
+			t.Fatalf("expected Windows auxiliary executable %s inside Camoufox dir to be rejected", aux)
+		}
+	}
+
+	// Linux POSIX shell wrapper (e.g. /usr/bin/camoufox -> exec /opt/camoufox/camoufox "$@") resolves to real binary
+	if runtime.GOOS != "windows" {
+		linuxInstallDir := filepath.Join(tmp, "opt-camoufox")
+		linuxRealExe := createFakeCamoufoxInstall(t, linuxInstallDir, "linux", BuiltinRelease, struct {
+			name          string
+			bidiStealth   bool
+			withWinFonts  bool
+			nonExecutable bool
+			customExeName string
+		}{bidiStealth: true})
+		usrBinDir := filepath.Join(tmp, "usr-bin")
+		if err := os.MkdirAll(usrBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		shWrapper := filepath.Join(usrBinDir, "camoufox")
+		shContent := "#!/bin/sh\nexec \"" + linuxRealExe + "\" \"$@\"\n"
+		if err := os.WriteFile(shWrapper, []byte(shContent), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		resolvedExe, build, err := validateExecutablePathForOS(shWrapper, "linux", false)
+		if err != nil {
+			t.Fatalf("expected POSIX shell wrapper %s to resolve to real Camoufox %s, got err: %v", shWrapper, linuxRealExe, err)
+		}
+		if canonicalPathKey(resolvedExe, "linux") != canonicalPathKey(linuxRealExe, "linux") || !build.Builtin {
+			t.Fatalf("unexpected wrapper resolution: resolved=%s want=%s build=%+v", resolvedExe, linuxRealExe, build)
+		}
+		// Python wrapper referencing the same path must still be rejected
+		pyWrapper := filepath.Join(usrBinDir, "camoufox-py")
+		pyContent := "#!/usr/bin/env python3\n# " + linuxRealExe + "\nimport click\n"
+		if err := os.WriteFile(pyWrapper, []byte(pyContent), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := validateExecutablePathForOS(pyWrapper, "linux", true); err == nil {
+			t.Fatalf("expected Python wrapper script to stay rejected even if text mentions a camoufox path")
+		}
 	}
 
 	// 2. Real Camoufox binary packaged with Gecko engine file (omni.ja) even without application.ini -> accepted,
