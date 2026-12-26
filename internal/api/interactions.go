@@ -63,7 +63,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := inlineRemoteMedia(r.Context(), generate.Contents); err != nil {
+	if err := s.inlineRemoteMedia(r.Context(), generate.Contents); err != nil {
 		if shouldWriteRequestError(r, err) {
 			writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		}

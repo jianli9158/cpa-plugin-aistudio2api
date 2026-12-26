@@ -98,48 +98,59 @@ func (s *server) sendInteractionWebhook(config interactionWebhookConfig, id, sta
 	}
 }
 
-// deliverInteractionWebhook 以 webhook-id 与 webhook-timestamp 请求头 POST 事件，每次投递前重新按最新白名单与公网 IP 校验并禁止重定向，非 2xx 时指数退避重试，遇安全策略拒绝立即停止
+// deliverInteractionWebhook 以 webhook-id 与 webhook-timestamp 请求头 POST 事件，每次投递前重新按最新白名单与公网 IP 校验并禁止重定向，非 2xx 时指数退避重试，遇安全策略拒绝或插件关闭立即停止
 func (s *server) deliverInteractionWebhook(uri, messageID string, body []byte) {
+	lifecycleCtx := context.Background()
+	if s != nil && s.config.Lifecycle != nil {
+		lifecycleCtx = s.config.Lifecycle
+	}
 	deadline := time.Now().Add(interactionWebhookWindow)
 	for delay := time.Second; ; delay = min(delay*2, time.Hour) {
+		if lifecycleCtx.Err() != nil {
+			return
+		}
 		validator := s.webhookOutboundValidator()
-		reqCtx, cancel := context.WithTimeout(context.Background(), interactionWebhookTimeout)
-		if _, _, err := validator.validateURL(reqCtx, uri); err != nil {
-			cancel()
+		if _, err := validator.validateURLPolicy(uri); err != nil {
 			if errors.Is(err, errOutboundBlocked) {
 				return
 			}
-		} else {
-			client, clientErr := validator.newHTTPClient(interactionWebhookTimeout, nil)
-			if clientErr == nil {
-				request, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, uri, bytes.NewReader(body))
-				if reqErr == nil {
-					request.Header.Set("Content-Type", "application/json")
-					request.Header.Set("webhook-id", messageID)
-					request.Header.Set("webhook-timestamp", strconv.FormatInt(time.Now().Unix(), 10))
-					response, err := client.Do(request)
-					if err == nil {
-						response.Body.Close()
-						cancel()
-						if response.StatusCode/100 == 2 {
-							return
-						}
-					} else {
-						cancel()
-						if errors.Is(err, errOutboundBlocked) {
-							return
-						}
-					}
-				} else {
-					cancel()
+		} else if transport, trErr := validator.newTransport(); trErr == nil {
+			client := validator.newHTTPClientWithTransport(interactionWebhookTimeout, transport, nil)
+			reqCtx, cancel := context.WithTimeout(lifecycleCtx, interactionWebhookTimeout)
+			request, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, uri, bytes.NewReader(body))
+			var statusCode int
+			var doErr error
+			if reqErr == nil {
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("webhook-id", messageID)
+				request.Header.Set("webhook-timestamp", strconv.FormatInt(time.Now().Unix(), 10))
+				var response *http.Response
+				response, doErr = client.Do(request)
+				if doErr == nil {
+					statusCode = response.StatusCode
+					response.Body.Close()
 				}
-			} else {
-				cancel()
+			}
+			cancel()
+			transport.CloseIdleConnections()
+			if reqErr == nil {
+				if doErr == nil && statusCode/100 == 2 {
+					return
+				}
+				if doErr != nil && (errors.Is(doErr, errOutboundBlocked) || lifecycleCtx.Err() != nil) {
+					return
+				}
 			}
 		}
 		if time.Now().Add(delay).After(deadline) {
 			return
 		}
-		time.Sleep(delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-lifecycleCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 }

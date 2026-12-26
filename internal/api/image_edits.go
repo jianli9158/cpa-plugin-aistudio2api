@@ -142,7 +142,7 @@ func (s *server) imageGenerationMask(ctx context.Context, mask responsesImageMas
 		return nil, err
 	}
 	contents := []aistudio.Content{{Parts: []aistudio.Part{part}}}
-	if err := inlineRemoteMedia(ctx, contents); err != nil {
+	if err := s.inlineRemoteMedia(ctx, contents); err != nil {
 		return nil, err
 	}
 	if contents[0].Parts[0].InlineData == nil {

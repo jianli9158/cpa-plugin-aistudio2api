@@ -954,7 +954,7 @@ func (s *server) prepareResponses(ctx context.Context, request *responsesRequest
 		return responsesPreparation{}, err
 	}
 	generateRequest = s.prepareSearch(generateRequest)
-	if err := inlineRemoteMedia(ctx, generateRequest.Contents); err != nil {
+	if err := s.inlineRemoteMedia(ctx, generateRequest.Contents); err != nil {
 		return responsesPreparation{}, err
 	}
 	var gifPrompt string

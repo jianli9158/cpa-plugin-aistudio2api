@@ -17,14 +17,14 @@ func validateNEON(src *byte, n int) int
 func scanJSONSafeNEON(src *byte, n int) int
 
 func encodeSIMD(dst, src []byte) int {
-	if len(src) < 48 {
+	if len(src) < 48 || len(dst) < EncodedLen(len(src)) {
 		return 0
 	}
 	return encodeNEON(unsafe.SliceData(dst), unsafe.SliceData(src), len(src))
 }
 
 func decodeSIMD(dst, src []byte) int {
-	if len(src) < 64 {
+	if len(src) < 64 || len(dst) < DecodedLen(len(src)) {
 		return 0
 	}
 	return decodeNEON(unsafe.SliceData(dst), unsafe.SliceData(src), len(src))

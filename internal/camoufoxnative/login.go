@@ -653,7 +653,7 @@ func decodeStorageCookie(value map[string]any) (storageCookie, bool) {
 	} else {
 		sameSite = strings.ToUpper(sameSite[:1]) + sameSite[1:]
 	}
-	partitionKey, _ := value["partitionKey"].(string)
+	partitionKey := decodeBiDiPartitionKey(value["partitionKey"])
 	httpOnly, _ := value["httpOnly"].(bool)
 	secure, _ := value["secure"].(bool)
 	return storageCookie{
@@ -667,6 +667,25 @@ func decodeStorageCookie(value map[string]any) (storageCookie, bool) {
 		SameSite:     sameSite,
 		PartitionKey: partitionKey,
 	}, true
+}
+
+func decodeBiDiPartitionKey(raw any) string {
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		for _, key := range []string{"sourceOrigin", "topLevelSite", "userContext"} {
+			if s, ok := v[key].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+		if len(v) > 0 {
+			if encoded, err := json.Marshal(v); err == nil {
+				return string(encoded)
+			}
+		}
+	}
+	return ""
 }
 
 func (session *loginSession) Close() error {

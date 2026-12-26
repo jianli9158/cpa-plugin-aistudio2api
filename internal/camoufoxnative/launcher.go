@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -237,6 +238,12 @@ func buildLoginPreferences(proxyValue, bypass string, config map[string]any, pro
 	prefs, err := firefoxPreferences(proxyValue, bypass)
 	if err != nil {
 		return nil, err
+	}
+	// 将 UI 语言包收敛至 Camoufox 内置语种，避免 en-SG/en-GB/nl-NL 等出口区域在启动时阻塞 BiDi session.new
+	if locale, _ := config["navigator.language"].(string); strings.TrimSpace(locale) != "" {
+		prefs["intl.locale.requested"] = packagedUILocale(locale)
+	} else {
+		prefs["intl.locale.requested"] = "en-US"
 	}
 	if dpr, ok := number(config["window.devicePixelRatio"]); ok && dpr > 0 {
 		prefs["layout.css.devPixelsPerPx"] = strconv.FormatFloat(dpr, 'f', -1, 64)
@@ -531,6 +538,14 @@ func normalizeBiDiEndpoint(endpoint string) string {
 }
 
 // windowsFontconfig 在临时 profile 目录内生成只读 fontconfig 配置（兼容新版 fonts/groups.json 与旧版 fonts/windows）
+func escapeXMLText(s string) string {
+	var buf strings.Builder
+	if err := xml.EscapeText(&buf, []byte(s)); err != nil {
+		return s
+	}
+	return buf.String()
+}
+
 func windowsFontconfig(executablePath string, profile string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(executablePath); err == nil && resolved != "" {
 		executablePath = resolved
@@ -547,14 +562,14 @@ func windowsFontconfig(executablePath string, profile string) (string, error) {
 		}
 		if err := json.Unmarshal(groupData, &groups); err == nil && len(groups.ReadBy["win"]) > 0 {
 			for _, group := range groups.ReadBy["win"] {
-				dirs.WriteString("<dir>" + filepath.Join(directory, "fonts", group) + "</dir>")
+				dirs.WriteString("<dir>" + escapeXMLText(filepath.Join(directory, "fonts", group)) + "</dir>")
 			}
 		}
 	}
 	if dirs.Len() == 0 {
 		winDir := filepath.Join(directory, "fonts", "windows")
 		if info, statErr := os.Stat(winDir); statErr == nil && info.IsDir() {
-			dirs.WriteString("<dir>" + winDir + "</dir>")
+			dirs.WriteString("<dir>" + escapeXMLText(winDir) + "</dir>")
 		} else {
 			return "", errors.New("未找到 Windows 字体目录")
 		}
@@ -565,7 +580,7 @@ func windowsFontconfig(executablePath string, profile string) (string, error) {
 	substitutes.WriteString("\t<alias binding=\"same\"><family>fantasy</family><prefer><family>Arial</family></prefer></alias>\n")
 	substitutesMap := windowsFontData().Substitutes
 	for _, alias := range slices.Sorted(maps.Keys(substitutesMap)) {
-		fmt.Fprintf(&substitutes, "\t<match target=\"pattern\"><test qual=\"any\" name=\"family\"><string>%s</string></test><edit name=\"family\" mode=\"assign\" binding=\"same\"><string>%s</string></edit></match>\n", alias, substitutesMap[alias])
+		fmt.Fprintf(&substitutes, "\t<match target=\"pattern\"><test qual=\"any\" name=\"family\"><string>%s</string></test><edit name=\"family\" mode=\"assign\" binding=\"same\"><string>%s</string></edit></match>\n", escapeXMLText(alias), escapeXMLText(substitutesMap[alias]))
 	}
 	content = strings.Replace(content, "</fontconfig>", substitutes.String()+"</fontconfig>", 1)
 	path := filepath.Join(profile, "fonts.conf")

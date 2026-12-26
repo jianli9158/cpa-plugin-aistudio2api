@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag (e.g. v1.0.1)"
         required: true
-        default: "v1.3.4"
+        default: "v1.3.5"
 
 permissions:
   contents: write
@@ -142,7 +142,7 @@ jobs:
             export CXX="zig c++ -target aarch64-linux-gnu.2.28"
           fi
           go vet ./...
-          go test ./internal/aistudio ./internal/api ./internal/app ./internal/base64simd ./internal/camoufoxnative ./internal/config ./internal/cpa ./internal/imagecodec/... ./internal/jsonscan ./internal/proxydial ./internal/resample ./internal/waa/...
+          go test ./internal/aistudio ./internal/api ./internal/app ./internal/base64simd ./internal/camoufoxnative ./internal/config ./internal/cpa ./internal/i18n ./internal/imagecodec/... ./internal/jsonscan ./internal/proxydial ./internal/resample ./internal/waa/...
 
       - name: Build Dynamic Library & Package Zip
         shell: bash
@@ -194,6 +194,8 @@ jobs:
                 export CXX="zig c++ -target aarch64-linux-gnu.2.28"
               fi
               LDFLAGS="-s -w -extldflags '-Wl,--version-script=${PWD}/cmd/aistudio2api-plugin/exports_linux.map -Wl,--gc-sections'"
+            elif [ "${{ matrix.goos }}" = "windows" ]; then
+              LDFLAGS="-s -w -extldflags '-Wl,${PWD}/cmd/aistudio2api-plugin/exports_windows.def -Wl,--gc-sections'"
             fi
             go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/aistudio2api-plugin
             if [ "${{ matrix.goos }}" = "linux" ]; then
@@ -209,6 +211,11 @@ jobs:
               echo "BAD_GLIBC=${BAD_GLIBC:-none}"
               test -z "$BAD_GLIBC"
               CPA_PLUGIN_LIB_PATH="${PWD}/out/${LIB_NAME}" go test -v ./internal/cpa -run TestDynamicLibraryDLOpenABI
+            elif [ "${{ matrix.goos }}" = "windows" ]; then
+              EXPORTED_SYMS=$(llvm-readobj --coff-exports "out/${LIB_NAME}" | awk '/Name:/ { print $2 }' | sort -u)
+              echo "EXPORTED_SYMS=${EXPORTED_SYMS}"
+              EXPECTED_SYMS=$(printf '%s\n' cliproxyPluginCall cliproxyPluginFree cliproxyPluginInit cliproxyPluginShutdown cliproxy_plugin_init | sort)
+              test "$EXPORTED_SYMS" = "$EXPECTED_SYMS"
             fi
             (cd out && zip -qr "../${ZIP_NAME}" "${LIB_NAME}")
           fi
@@ -242,10 +249,16 @@ jobs:
             gh release create "$RAW_TAG" --title "$RAW_TAG" --generate-notes --repo "${{ github.repository }}"
           fi
           for asset in *.zip checksums.txt; do
+            uploaded=0
             for attempt in 1 2 3 4 5; do
               if gh release upload "$RAW_TAG" "$asset" --clobber --repo "${{ github.repository }}"; then
+                uploaded=1
                 break
               fi
               sleep 3
             done
+            if [ "$uploaded" -ne 1 ]; then
+              echo "ERROR: failed to upload release asset $asset after 5 attempts" >&2
+              exit 1
+            fi
           done

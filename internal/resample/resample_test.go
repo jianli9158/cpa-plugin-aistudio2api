@@ -94,3 +94,27 @@ func TestPCMRejectsAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestPCMInvalidInputsAndExtremeRatioSafe(t *testing.T) {
+	if out := PCM(nil, 2, 24000, 16000); out != nil {
+		t.Fatalf("expected nil for empty input, got len=%d", len(out))
+	}
+	if out := PCM([]byte{1, 2, 3, 4}, 0, 24000, 16000); out != nil {
+		t.Fatalf("expected nil for channels=0, got len=%d", len(out))
+	}
+	if out := PCM([]byte{1, 2, 3, 4}, 1, 0, 16000); out != nil {
+		t.Fatalf("expected nil for from=0, got len=%d", len(out))
+	}
+	if out := PCM([]byte{1, 2, 3, 4}, 1, 24000, -1); out != nil {
+		t.Fatalf("expected nil for to<=0, got len=%d", len(out))
+	}
+	same := []byte{1, 2, 3, 4}
+	if out := PCM(same, 1, 16000, 16000); len(out) != 4 || &out[0] == &same[0] {
+		t.Fatalf("expected independent copy for from==to, got %v", out)
+	}
+	// Extreme downsample ratio (960000 -> 1001) must not OOM via exact coef table
+	sample := make([]byte, 2000)
+	if out := PCM(sample, 1, 960000, 1001); len(out) == 0 {
+		t.Fatalf("expected non-empty output for extreme downsample ratio")
+	}
+}

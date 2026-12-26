@@ -99,13 +99,14 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 		Method:            upstreamMethod,
 		AllowedAccountIDs: allowedAccounts,
 	}
-	groups, classifyErr := rt.Pool().ClassifyCandidates(p.ctx, selection, nil)
+	ctx := p.pluginCtx()
+	groups, classifyErr := rt.Pool().ClassifyCandidates(ctx, selection, nil)
 	if classifyErr == nil && upstreamMethod != "" {
 		total := len(groups.WarmReady) + len(groups.StandbyReady) + len(groups.WarmAvailable) + len(groups.StandbyBusy) + len(groups.WarmBusy)
 		if total == 0 && groups.EarliestCooldown.Until.IsZero() {
 			fallbackSel := selection
 			fallbackSel.Method = ""
-			if fallbackGroups, fErr := rt.Pool().ClassifyCandidates(p.ctx, fallbackSel, nil); fErr == nil {
+			if fallbackGroups, fErr := rt.Pool().ClassifyCandidates(ctx, fallbackSel, nil); fErr == nil {
 				groups = fallbackGroups
 			}
 		}
@@ -307,7 +308,7 @@ func (p *Plugin) handleQuotaFetch(raw []byte) (any, error) {
 			break
 		}
 	}
-	if matched == nil && len(statuses) > 0 {
+	if matched == nil && accID == "" && len(statuses) > 0 {
 		matched = &statuses[0]
 	}
 
@@ -317,6 +318,10 @@ func (p *Plugin) handleQuotaFetch(raw []byte) (any, error) {
 	desc := "全部模型就绪可用"
 	modelsCount := 0.0
 	now := time.Now()
+	if matched == nil && accID != "" {
+		remaining = 0.0
+		desc = "未找到对应账号: " + accID
+	}
 	if matched != nil {
 		if matched.BenefitTier != "" {
 			tierName = string(matched.BenefitTier)
@@ -329,7 +334,7 @@ func (p *Plugin) handleQuotaFetch(raw []byte) (any, error) {
 		var primaryReason string
 		for scope, cd := range matched.Cooldowns {
 			if !cd.Until.IsZero() && now.After(cd.Until) {
-				_ = rt.Admin.ClearCooldown(p.ctx, matched.ID, scope)
+				_ = rt.Admin.ClearCooldown(p.pluginCtx(), matched.ID, scope)
 				continue
 			}
 			activeCooldowns[scope] = cd
@@ -406,7 +411,7 @@ func (p *Plugin) handleQuotaReset(raw []byte) (any, error) {
 	accID := extractAccountIDFromAuth(req.StorageJSON, req.Metadata, req.Attributes)
 	scope := ""
 	if accID != "" {
-		if err := rt.Admin.ClearCooldown(p.ctx, accID, scope); err != nil {
+		if err := rt.Admin.ClearCooldown(p.pluginCtx(), accID, scope); err != nil {
 			return pluginapi.QuotaResetResponse{
 				Success: false,
 				Message: err.Error(),
@@ -419,7 +424,7 @@ func (p *Plugin) handleQuotaReset(raw []byte) (any, error) {
 	}
 
 	for _, st := range rt.Pool().Status() {
-		_ = rt.Admin.ClearCooldown(p.ctx, st.ID, scope)
+		_ = rt.Admin.ClearCooldown(p.pluginCtx(), st.ID, scope)
 	}
 	return pluginapi.QuotaResetResponse{
 		Success: true,

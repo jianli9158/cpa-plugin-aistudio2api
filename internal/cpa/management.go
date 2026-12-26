@@ -58,8 +58,15 @@ func (p *Plugin) handleCLIRun(raw []byte) (any, error) {
 	}
 
 	if flag, ok := req.TriggeredFlags["aistudio2api-login"]; ok && flag.Set && strings.EqualFold(flag.Value, "true") {
-		created, err := rt.Admin.CreateAccount(p.ctx, api.AccountCreateInput{
-			Proxy: p.appCfg.Proxy,
+		if !p.chromeLogin.TryLock() {
+			return pluginapi.CommandLineExecutionResponse{
+				ExitCode: 1,
+				Stderr:   []byte("Another isolated browser login or verification window is already in progress.\n"),
+			}, nil
+		}
+		defer p.chromeLogin.Unlock()
+		created, err := rt.Admin.CreateAccount(p.pluginCtx(), api.AccountCreateInput{
+			Proxy: p.appConfigSnapshot().Proxy,
 		}, nil)
 		if err != nil {
 			return pluginapi.CommandLineExecutionResponse{
@@ -76,8 +83,9 @@ func (p *Plugin) handleCLIRun(raw []byte) (any, error) {
 	}
 
 	if flag, ok := req.TriggeredFlags["aistudio2api-status"]; ok && flag.Set && strings.EqualFold(flag.Value, "true") {
-		status, _ := rt.Admin.Status(p.ctx)
-		accounts, _ := rt.Admin.Accounts(p.ctx)
+		ctx := p.pluginCtx()
+		status, _ := rt.Admin.Status(ctx)
+		accounts, _ := rt.Admin.Accounts(ctx)
 		out, _ := json.MarshalIndent(map[string]any{
 			"status":   status,
 			"accounts": redactAdminAccounts(accounts),
@@ -162,11 +170,12 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		}), nil
 	}
 
+	ctx := p.pluginCtx()
 	switch {
 	case method == http.MethodGet && path == "/v0/management/aistudio2api/status":
 		return p.buildStatusManagementResponse(rt), nil
 	case method == http.MethodPost && path == "/v0/management/aistudio2api/service/start":
-		status, err := rt.Admin.StartService(p.ctx)
+		status, err := rt.Admin.StartService(ctx)
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadGateway, map[string]any{"error": err.Error(), "status": status}), nil
 		}
@@ -178,7 +187,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 
 	case method == http.MethodPost && path == "/v0/management/aistudio2api/service/stop":
 		p.serviceStopped.Store(true)
-		status, err := rt.Admin.StopService(p.ctx)
+		status, err := rt.Admin.StopService(ctx)
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadGateway, map[string]any{"error": err.Error(), "status": status}), nil
 		}
@@ -187,13 +196,13 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"status": status}), nil
 	case method == http.MethodGet && path == "/v0/management/aistudio2api/accounts":
-		accounts, err := rt.Admin.Accounts(p.ctx)
+		accounts, err := rt.Admin.Accounts(ctx)
 		if err != nil {
 			return jsonManagementResponse(http.StatusInternalServerError, map[string]any{"error": err.Error()}), nil
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"accounts": redactAdminAccounts(accounts)}), nil
 	case method == http.MethodGet && path == "/v0/management/aistudio2api/accounts/exits":
-		exits, err := rt.Admin.AccountExits(p.ctx)
+		exits, err := rt.Admin.AccountExits(ctx)
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadGateway, map[string]any{"error": err.Error()}), nil
 		}
@@ -211,7 +220,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if len(req.Body) > 0 {
 			_ = json.Unmarshal(req.Body, &input)
 		}
-		created, err := rt.Admin.CreateAccount(p.ctx, input, nil)
+		created, err := rt.Admin.CreateAccount(ctx, input, nil)
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
@@ -238,7 +247,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		var err error
 		if accountID != "" {
 			if body.Proxy != nil {
-				if existing, eErr := rt.Admin.Accounts(p.ctx); eErr == nil {
+				if existing, eErr := rt.Admin.Accounts(ctx); eErr == nil {
 					for _, acc := range existing {
 						if strings.EqualFold(acc.ID, accountID) {
 							if resolvedProxy, changed := resolveUpdatedProxy(body.Proxy, acc.Proxy); changed {
@@ -250,8 +259,9 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 								if tz == "" {
 									tz = "America/Los_Angeles"
 								}
-								_, _ = rt.Admin.UpdateAccount(p.ctx, accountID, api.AccountInput{
+								_, _ = rt.Admin.UpdateAccount(ctx, accountID, api.AccountInput{
 									Label:    accountID,
+									Note:     acc.Note,
 									Enabled:  acc.Enabled,
 									Proxy:    resolvedProxy,
 									Locale:   locale,
@@ -263,13 +273,13 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 					}
 				}
 			}
-			updated, err = rt.Admin.LoginAccount(p.ctx, accountID, nil)
+			updated, err = rt.Admin.LoginAccount(ctx, accountID, nil)
 		} else {
 			proxyVal := ""
 			if body.Proxy != nil {
 				proxyVal = strings.TrimSpace(*body.Proxy)
 			}
-			updated, err = rt.Admin.CreateAccount(p.ctx, api.AccountCreateInput{Proxy: proxyVal}, nil)
+			updated, err = rt.Admin.CreateAccount(ctx, api.AccountCreateInput{Proxy: proxyVal}, nil)
 		}
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
@@ -295,7 +305,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if accountID == "" {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "account_id is required"}), nil
 		}
-		verified, err := rt.Admin.VerifyAccount(p.ctx, accountID, nil)
+		verified, err := rt.Admin.VerifyAccount(ctx, accountID, nil)
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
@@ -313,7 +323,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if err := json.Unmarshal(req.Body, &input); err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
-		discovered, err := rt.Admin.DiscoverCookieAccounts(p.ctx, input)
+		discovered, err := rt.Admin.DiscoverCookieAccounts(ctx, input)
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
@@ -350,7 +360,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if label == "" {
 			label = strings.TrimSpace(body.Email)
 		}
-		created, err := rt.Admin.ImportAccountState(p.ctx, api.AccountStateInput{
+		created, err := rt.Admin.ImportAccountState(ctx, api.AccountStateInput{
 			Label:        label,
 			AuthUser:     body.AuthUser,
 			Proxy:        body.Proxy,
@@ -376,11 +386,11 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if strings.TrimSpace(body.AccountID) == "" {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "account_id is required"}), nil
 		}
-		models, err := rt.RefreshAccountModels(p.ctx, body.AccountID)
+		models, err := rt.RefreshAccountModels(ctx, body.AccountID)
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadGateway, map[string]any{"error": err.Error()}), nil
 		}
-		if accounts, err := rt.Admin.Accounts(p.ctx); err == nil {
+		if accounts, err := rt.Admin.Accounts(ctx); err == nil {
 			for _, acc := range accounts {
 				if strings.EqualFold(acc.ID, body.AccountID) {
 					_ = p.SyncAccountToHostAuth(req.HostCallbackID, acc)
@@ -392,6 +402,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/update":
 		var body struct {
 			AccountID string  `json:"account_id"`
+			Note      *string `json:"note,omitempty"`
 			Enabled   bool    `json:"enabled"`
 			Proxy     *string `json:"proxy,omitempty"`
 			Locale    string  `json:"locale"`
@@ -403,10 +414,12 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		locale := strings.TrimSpace(body.Locale)
 		timezone := strings.TrimSpace(body.Timezone)
 		existingProxy := ""
-		if existing, err := rt.Admin.Accounts(p.ctx); err == nil {
+		existingNote := ""
+		if existing, err := rt.Admin.Accounts(ctx); err == nil {
 			for _, acc := range existing {
 				if strings.EqualFold(acc.ID, body.AccountID) {
 					existingProxy = acc.Proxy
+					existingNote = acc.Note
 					if locale == "" {
 						locale = acc.Locale
 					}
@@ -423,9 +436,14 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if timezone == "" {
 			timezone = "America/Los_Angeles"
 		}
+		note := existingNote
+		if body.Note != nil {
+			note = strings.TrimSpace(*body.Note)
+		}
 		resolvedProxy, _ := resolveUpdatedProxy(body.Proxy, existingProxy)
-		updated, err := rt.Admin.UpdateAccount(p.ctx, body.AccountID, api.AccountInput{
+		updated, err := rt.Admin.UpdateAccount(ctx, body.AccountID, api.AccountInput{
 			Label:    body.AccountID,
+			Note:     note,
 			Enabled:  body.Enabled,
 			Proxy:    resolvedProxy,
 			Locale:   locale,
@@ -450,7 +468,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if accountID == "" {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "account_id is required"}), nil
 		}
-		updated, err := rt.Admin.SetAccountState(p.ctx, accountID, targetState)
+		updated, err := rt.Admin.SetAccountState(ctx, accountID, targetState)
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
@@ -471,14 +489,14 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if err := json.Unmarshal(req.Body, &body); err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
-		if err := rt.Admin.DeleteAccount(p.ctx, body.AccountID); err != nil {
+		if err := rt.Admin.DeleteAccount(ctx, body.AccountID); err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
 		p.RemoveAccountFromHostAuth(body.AccountID)
 		return jsonManagementResponse(http.StatusOK, map[string]any{"deleted": body.AccountID}), nil
 
 	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/sync-auth":
-		accounts, err := rt.Admin.Accounts(p.ctx)
+		accounts, err := rt.Admin.Accounts(ctx)
 		if err != nil {
 			return jsonManagementResponse(http.StatusInternalServerError, map[string]any{"error": err.Error()}), nil
 		}
@@ -507,12 +525,12 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if accountID == "" {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": "请指定要清除冷却的账户邮箱 (account_id)"}), nil
 		}
-		if err := rt.Admin.ClearCooldown(p.ctx, accountID, scope); err != nil {
+		if err := rt.Admin.ClearCooldown(ctx, accountID, scope); err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"cleared": true, "account_id": accountID}), nil
 	case method == http.MethodGet && path == "/v0/management/aistudio2api/models":
-		models, err := rt.Admin.CatalogModels(p.ctx)
+		models, err := rt.Admin.CatalogModels(ctx)
 		if err != nil || len(models) == 0 {
 			models = p.collectRawCatalogModels("")
 		}
@@ -575,14 +593,31 @@ func resolveUpdatedProxy(newProxyPtr *string, existingProxy string) (string, boo
 	if cur != "" && candidate == redactProxyURLString(cur) {
 		return cur, false
 	}
+	// 用户在 WebUI 中仅修改带密码代理的端口/主机时，输入框中的密码为 url.Redacted() 产生的 "xxxxx"；
+	// 当新旧 URL 用户名相同且旧 URL 存在真实密码时自动回填原密码，避免字面 "xxxxx" 覆盖凭据。
+	if cur != "" {
+		if curURL, curErr := url.Parse(cur); curErr == nil && curURL.User != nil {
+			if oldPass, hasOldPass := curURL.User.Password(); hasOldPass {
+				if candURL, candErr := url.Parse(candidate); candErr == nil && candURL.User != nil {
+					if candPass, hasCandPass := candURL.User.Password(); hasCandPass && candPass == "xxxxx" && candURL.User.Username() == curURL.User.Username() {
+						candURL.User = url.UserPassword(candURL.User.Username(), oldPass)
+						candidate = candURL.String()
+					}
+				}
+			}
+		}
+	}
 	return candidate, candidate != cur
 }
 
 func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.ManagementResponse {
-	status, _ := rt.Admin.Status(p.ctx)
-	accounts, _ := rt.Admin.Accounts(p.ctx)
+	ctx := p.pluginCtx()
+	appCfg := p.appConfigSnapshot()
+	pluginCfg := p.Config()
+	status, _ := rt.Admin.Status(ctx)
+	accounts, _ := rt.Admin.Accounts(ctx)
 	accounts = redactAdminAccounts(accounts)
-	cooldowns, _ := rt.Admin.Cooldowns(p.ctx)
+	cooldowns, _ := rt.Admin.Cooldowns(ctx)
 	now := time.Now()
 	seenCooldowns := make(map[string]struct{}, len(cooldowns))
 	for _, cd := range cooldowns {
@@ -620,8 +655,8 @@ func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.
 			})
 		}
 	}
-	activeReqs, _ := rt.Admin.Requests(p.ctx)
-	models, _ := rt.Admin.CatalogModels(p.ctx)
+	activeReqs, _ := rt.Admin.Requests(ctx)
+	models, _ := rt.Admin.CatalogModels(ctx)
 	loginBrowser := rt.LoginBrowserStatus(true)
 	return jsonManagementResponse(http.StatusOK, map[string]any{
 		"status":                     status,
@@ -629,9 +664,9 @@ func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.
 		"cooldowns":                  cooldowns,
 		"active_requests":            activeReqs,
 		"models_count":               len(models),
-		"waa_backend":                p.appCfg.WAABackend,
-		"data_dir":                   p.pluginCfg.DataDir,
-		"accounts_dir":               p.appCfg.AuthStates,
+		"waa_backend":                appCfg.WAABackend,
+		"data_dir":                   pluginCfg.DataDir,
+		"accounts_dir":               appCfg.AuthStates,
 		"login_browser_mode":         loginBrowser.Mode,
 		"active_login_browser":       loginBrowser.ActiveBrowser,
 		"camoufox_available":         loginBrowser.CamoufoxAvailable,
@@ -646,7 +681,7 @@ func (p *Plugin) buildStatusManagementResponse(rt *app.PluginRuntime) pluginapi.
 		"camoufox_error":             loginBrowser.CamoufoxError,
 		"chrome_available":           loginBrowser.ChromeAvailable,
 		"chrome_binary":              loginBrowser.ChromeBinary,
-		"enable_assistant_models":    p.appCfg.EnableAssistantModels,
+		"enable_assistant_models":    appCfg.EnableAssistantModels,
 	})
 }
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
@@ -84,6 +85,7 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config) (*PluginRuntime, e
 		EgressProxy:         mgr.egressProxy,
 		AllowedMCPHosts:     mgr.allowedMCPHosts,
 		AllowedWebhookHosts: mgr.allowedWebhookHosts,
+		Lifecycle:           ctx,
 	})
 	rt := &PluginRuntime{
 		Manager: mgr,
@@ -91,6 +93,10 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config) (*PluginRuntime, e
 		Handler: handler,
 		Config:  cfg,
 	}
+	// 异步清理异常退出遗留的 Camoufox 隔离临时 profile 目录
+	go func() {
+		_, _ = camoufoxnative.CleanupStaleProfiles()
+	}()
 	if cfg.AutoStart {
 		go func() {
 			_ = rt.EnsureRunning(ctx)
@@ -222,10 +228,19 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 	}
 	cur := rt.Manager.current
 	var adaptiveLogin *aistudio.AdaptiveLoginDriver
+	var ra *runtimeAdmin
+	var prevGlobalProxy string
 	if cur != nil {
-		cur.config = cfg
-		if ra, ok := cur.admin.(*runtimeAdmin); ok && ra != nil {
-			ra.config = cfg
+		// 仅保留与当前已建实例强绑定的结构性字段（AuthStates、WAABackend），
+		// 这样修改数据目录或 WAA 后端后手动重启服务仍会触发 lifecycle.go 的实例重建。
+		updatedCurCfg := cfg
+		updatedCurCfg.AuthStates = cur.config.AuthStates
+		updatedCurCfg.WAABackend = cur.config.WAABackend
+		cur.config = updatedCurCfg
+		if adminInst, ok := cur.admin.(*runtimeAdmin); ok && adminInst != nil {
+			ra = adminInst
+			prevGlobalProxy = ra.globalProxy
+			ra.config = updatedCurCfg
 			if drv, ok := ra.login.(*aistudio.AdaptiveLoginDriver); ok {
 				adaptiveLogin = drv
 			}
@@ -246,7 +261,24 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 	)
 	if ts, ok := cur.service.(*trackedService); ok && ts != nil {
 		ts.ApplyHotConfig(cfg)
-		ts.discoverHiddenModels.Store(cfg.DiscoverHiddenModels)
+		proxyList, globalProxy, _, _ := resolveProxyConfig(cfg.Proxy)
+		if err := ts.setSharedGlobalProxy(globalProxy); err != nil && ts.requests != nil {
+			ts.requests.log("service", "WARN", "热重载全局代理失败", "error", err)
+		}
+		if ra != nil {
+			rt.Manager.mu.Lock()
+			ra.globalProxy = globalProxy
+			rt.Manager.mu.Unlock()
+			if ra.proxies != nil {
+				if changed, err := ra.proxies.SetProxies(prevGlobalProxy, proxyList); err != nil {
+					if ts.requests != nil {
+						ts.requests.log("service", "WARN", "热重载代理池失败", "error", err)
+					}
+				} else if len(changed) > 0 {
+					ra.rebindAccounts(changed)
+				}
+			}
+		}
 		accounts := apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts)
 		cur.service.SetAPIKeyAccounts(accounts)
 		rt.Manager.setAPIKey(cfg.ProxyAPIKey, accounts)
@@ -258,7 +290,6 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 		if ts.pool != nil {
 			ts.pool.SetRoutingStrategy(cfg.RoutingStrategy)
 			ts.pool.SetAccountOrder(accountOrder(cfg.AccountOrder))
-			ts.pool.SetUpstreamChannels(upstreamChannels(cfg.UpstreamChannels))
 			ts.pool.SetModelChannels(modelChannels(cfg.ModelChannels))
 			ts.pool.SetModelAccounts(modelAccounts(cfg.ModelAccounts))
 			ts.pool.SetAssistantEnabled(cfg.EnableAssistantModels)
@@ -269,6 +300,7 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 				ts.pool.SetBuildChatAccounts(nil)
 			}
 		}
+		cur.service.ApplyChannelsAndHidden(cfg)
 	}
 }
 

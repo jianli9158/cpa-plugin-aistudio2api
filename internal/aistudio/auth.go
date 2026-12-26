@@ -491,14 +491,24 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 		}
 		parsed = append(parsed, cookies[0])
 	}
+	sourceHost := strings.ToLower(strings.TrimSpace(source.Hostname()))
 	for _, incoming := range parsed {
+		// 分区（CHIPS）Cookie 与第一方未分区凭证域隔离，不得覆写或删除未分区主 Cookie
+		if incoming.Partitioned {
+			continue
+		}
 		rawDomain := strings.ToLower(strings.TrimSpace(incoming.Domain))
 		domainCookie := rawDomain != ""
 		domain := rawDomain
 		if !domainCookie {
-			domain = strings.ToLower(source.Hostname())
-		} else if !strings.HasPrefix(domain, ".") {
-			domain = "." + domain
+			domain = sourceHost
+		} else {
+			if !strings.HasPrefix(domain, ".") {
+				domain = "." + domain
+			}
+			if sourceHost != "" && !cookieDomainMatches(domain, sourceHost) {
+				continue
+			}
 		}
 		cookiePath := incoming.Path
 		if cookiePath == "" {

@@ -300,7 +300,7 @@ func (p *Plugin) handleExecutorExecute(raw []byte) (any, error) {
 	}
 
 	targetModel := resolveExecutorTargetModel(req.Model, req.Payload)
-	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.ctx, targetModel, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
+	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.pluginCtx(), targetModel, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +333,7 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 	}
 
 	targetModel := resolveExecutorTargetModel(req.Model, req.Payload)
-	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.ctx, targetModel, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
+	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.pluginCtx(), targetModel, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
 	if err != nil {
 		return nil, err
 	}
@@ -385,12 +385,13 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 	<-sw.headerReady
 	if sw.statusCode >= 400 {
 		<-sw.done
-		return nil, extractHTTPError(sw.statusCode, sw.header, sw.errBuf.Bytes())
+		return nil, extractHTTPError(sw.statusCode, sw.clonedHeaders(), sw.errBuf.Bytes())
 	}
 
-	defer close(sw.rpcReturned)
+	headers := sw.clonedHeaders()
+	close(sw.rpcReturned)
 	return rpcExecutorStreamResponse{
-		Headers: sw.clonedHeaders(),
+		Headers: headers,
 	}, nil
 }
 
@@ -399,6 +400,7 @@ type liveStreamResponseWriter struct {
 	streamID    string
 	cancel      context.CancelFunc
 	header      http.Header
+	headerSnap  http.Header
 	statusCode  int
 	headerOnce  sync.Once
 	headerReady chan struct{}
@@ -427,6 +429,7 @@ func (w *liveStreamResponseWriter) Header() http.Header {
 func (w *liveStreamResponseWriter) WriteHeader(statusCode int) {
 	w.headerOnce.Do(func() {
 		w.statusCode = statusCode
+		w.headerSnap = cloneHTTPHeader(w.header)
 		close(w.headerReady)
 	})
 }
@@ -454,26 +457,19 @@ func (w *liveStreamResponseWriter) Flush() {
 }
 
 func (w *liveStreamResponseWriter) clonedHeaders() http.Header {
-	return cloneHTTPHeader(w.header)
+	return cloneHTTPHeader(w.headerSnap)
 }
 
 func (w *liveStreamResponseWriter) finishHandler(streamErr *pluginabi.Error) {
 	w.WriteHeader(http.StatusOK)
 	defer close(w.done)
-	if w.statusCode >= 400 && streamErr == nil {
+	// statusCode >= 400 时 handleExecutorExecuteStream 会等待 <-w.done 并直接同步返回 RPC 错误，无需发送 closeStream。
+	if w.statusCode >= 400 {
 		return
 	}
-	select {
-	case <-w.rpcReturned:
-		_ = w.plugin.closeStream(w.streamID, streamErr)
-	default:
-		if streamErr != nil {
-			// RPC hasn't returned yet because statusCode >= 400 was set before headerReady closed
-			return
-		}
-		<-w.rpcReturned
-		_ = w.plugin.closeStream(w.streamID, nil)
-	}
+	// statusCode < 400 时 handleExecutorExecuteStream 必然关闭 w.rpcReturned，无论是否发生 panic 都必须发送 closeStream。
+	<-w.rpcReturned
+	_ = w.plugin.closeStream(w.streamID, streamErr)
 }
 
 func (p *Plugin) emitStreamChunk(streamID string, payload []byte) error {
@@ -504,7 +500,7 @@ func (p *Plugin) handleExecutorCountTokens(raw []byte) (any, error) {
 	}
 
 	targetModel := resolveExecutorTargetModel(req.Model, req.Payload)
-	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.ctx, targetModel, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
+	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.pluginCtx(), targetModel, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
 	if err != nil {
 		return nil, err
 	}
@@ -615,7 +611,7 @@ func (p *Plugin) handleExecutorHTTPRequest(raw []byte) (any, error) {
 		targetURL = u.String()
 	}
 
-	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.ctx, "", req.StorageJSON, req.Metadata, req.Attributes)
+	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.pluginCtx(), "", req.StorageJSON, req.Metadata, req.Attributes)
 	if err != nil {
 		return nil, err
 	}

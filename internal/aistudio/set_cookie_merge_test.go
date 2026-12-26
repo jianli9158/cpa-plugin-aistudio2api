@@ -48,4 +48,20 @@ func TestMergeSetCookieHeadersRFC6265(t *testing.T) {
 	if cc != "old-cc" {
 		t.Fatalf("合并失败后 SIDCC 被半改写为 %q", cc)
 	}
+
+	// Partitioned (CHIPS) Cookie 或跨域名 Set-Cookie 不得覆写或删除第一方未分区主 Cookie
+	partitionedAndCrossDomain := []string{
+		"__Secure-1PSIDTS=chips-poison; Domain=.google.com; Path=/; Max-Age=3600; Secure; HttpOnly; Partitioned",
+		"SIDCC=; Domain=.google.com; Path=/; Max-Age=0; Secure; Partitioned",
+		"SIDCC=foreign-poison; Domain=.evil.com; Path=/; Max-Age=3600; Secure",
+	}
+	if err := state.MergeSetCookieHeaders(partitionedAndCrossDomain, "https://accounts.google.com/RotateCookies", now); err != nil {
+		t.Fatalf("MergeSetCookieHeaders(partitioned): %v", err)
+	}
+	if got, ok := state.CookieValue("__Secure-1PSIDTS", "https://aistudio.google.com/", now); !ok || got != "new-ts" {
+		t.Fatalf("Partitioned Cookie 污染了未分区 __Secure-1PSIDTS: got %q (%v)", got, ok)
+	}
+	if got, ok := state.CookieValue("SIDCC", "https://aistudio.google.com/", now); !ok || got != "old-cc" {
+		t.Fatalf("Partitioned/跨域 Cookie 污染或删除了未分区 SIDCC: got %q (%v)", got, ok)
+	}
 }

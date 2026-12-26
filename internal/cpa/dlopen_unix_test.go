@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Mag1cFall/AIStudio2API/internal/cpa"
+	"github.com/Mag1cFall/AIStudio2API/internal/cpa/internal/dlopentest"
 )
 
 func resolveBuiltPluginLibPath() (string, error) {
@@ -38,8 +38,8 @@ func TestDynamicLibraryDLOpenABI(t *testing.T) {
 		"schema_version": 10,
 		"config_yaml":    cfgYAML,
 	})
-	got, err := cpa.CallSharedLibraryABI(dylibPath, "plugin.register", string(payloadBytes))
-	_, _ = cpa.CallSharedLibraryABI(dylibPath, "plugin.shutdown", `{}`)
+	got, err := dlopentest.CallSharedLibraryABI(dylibPath, "plugin.register", string(payloadBytes))
+	_, _ = dlopentest.CallSharedLibraryABI(dylibPath, "plugin.shutdown", `{}`)
 	if err != nil {
 		t.Fatalf("CallSharedLibraryABI failed: %v", err)
 	}

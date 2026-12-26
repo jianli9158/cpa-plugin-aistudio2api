@@ -23,14 +23,14 @@ func validateAVX2(src *byte, n int) int
 func scanJSONSafeAVX2(src *byte, n int) int
 
 func encodeSIMD(dst, src []byte) int {
-	if !hasAVX2 || len(src) < 28 {
+	if !hasAVX2 || len(src) < 28 || len(dst) < EncodedLen(len(src)) {
 		return 0
 	}
 	return encodeAVX2(unsafe.SliceData(dst), unsafe.SliceData(src), len(src))
 }
 
 func decodeSIMD(dst, src []byte) int {
-	if !hasAVX2 || len(src) < 40 {
+	if !hasAVX2 || len(src) < 40 || len(dst) < DecodedLen(len(src)) {
 		return 0
 	}
 	return decodeAVX2(unsafe.SliceData(dst), unsafe.SliceData(src), len(src))

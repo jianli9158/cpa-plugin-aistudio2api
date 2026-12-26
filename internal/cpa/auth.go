@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -110,7 +111,7 @@ func (p *Plugin) handleAuthParse(raw []byte) (any, error) {
 		return pluginapi.AuthParseResponse{Handled: false}, nil
 	}
 
-	authData, err := p.parseAndSyncAuthPayload(p.ctx, req.FileName, req.RawJSON, payload)
+	authData, err := p.parseAndSyncAuthPayload(p.pluginCtx(), req.FileName, req.RawJSON, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +189,7 @@ func (p *Plugin) parseAndSyncAuthPayload(ctx context.Context, fileName string, r
 				}
 				if updated, uErr := rt.Admin.UpdateAccount(ctx, imported.ID, api.AccountInput{
 					Label:    imported.ID,
+					Note:     imported.Note,
 					Enabled:  wantEnabled,
 					Proxy:    imported.Proxy,
 					Locale:   locale,
@@ -348,8 +350,18 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	loginStatus := rt.LoginBrowserStatus(false)
+	activeBrowser := loginStatus.ActiveBrowser
+	autoBrowser := os.Getenv("AISTUDIO2API_NO_AUTO_BROWSER") == "" && activeBrowser != ""
+	if autoBrowser {
+		if !p.chromeLogin.TryLock() {
+			return nil, pluginabi.NewError("login_in_progress", "已有一个本机隔离登录或验证窗口正在进行中，请在该窗口完成后重试", http.StatusConflict)
+		}
+	}
+
+	loginCtx := p.pluginCtx()
 	initial := make(map[string]struct{})
-	if accounts, err := rt.Admin.Accounts(p.ctx); err == nil {
+	if accounts, err := rt.Admin.Accounts(loginCtx); err == nil {
 		for _, acc := range accounts {
 			initial[strings.ToLower(strings.TrimSpace(acc.ID))] = struct{}{}
 		}
@@ -370,53 +382,48 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 	p.loginStates[stateID] = session
 	p.loginStateMu.Unlock()
 
-	proxyURL := strings.TrimSpace(p.appCfg.Proxy)
+	proxyURL := strings.TrimSpace(p.appConfigSnapshot().Proxy)
 	if proxyURL == "" {
 		proxyURL = strings.TrimSpace(req.Host.ProxyURL)
 	}
 	hostCallbackID := req.HostCallbackID
 
-	loginStatus := rt.LoginBrowserStatus(false)
-	activeBrowser := loginStatus.ActiveBrowser
 	// Immediately launch the local isolated login browser (Camoufox if installed, else Chrome) when the user clicks "Start Login" in ECPA
-	if os.Getenv("AISTUDIO2API_NO_AUTO_BROWSER") == "" {
-		if activeBrowser != "" && p.chromeLogin.TryLock() {
-			loginCtx := p.pluginCtx()
-			go func(ctx context.Context, state string, proxy string, cbID string) {
-				defer p.chromeLogin.Unlock()
-				defer func() {
-					if r := recover(); r != nil {
-						p.loginStateMu.Lock()
-						if st, ok := p.loginStates[state]; ok && st != nil {
-							st.Done = true
-							st.ErrorMessage = fmt.Sprintf("login panic: %v", r)
-						}
-						p.loginStateMu.Unlock()
+	if autoBrowser {
+		go func(ctx context.Context, state string, proxy string, cbID string) {
+			defer p.chromeLogin.Unlock()
+			defer func() {
+				if r := recover(); r != nil {
+					p.loginStateMu.Lock()
+					if st, ok := p.loginStates[state]; ok && st != nil {
+						st.Done = true
+						st.ErrorMessage = fmt.Sprintf("login panic: %v", r)
 					}
-				}()
-				created, loginErr := rt.Admin.CreateAccount(ctx, api.AccountCreateInput{
-					Proxy: proxy,
-				}, nil)
-
-				p.loginStateMu.Lock()
-				st, ok := p.loginStates[state]
-				if ok && st != nil {
-					st.Done = true
-					if loginErr != nil {
-						st.ErrorMessage = loginErr.Error()
-					} else {
-						accCopy := created
-						st.Account = &accCopy
-					}
+					p.loginStateMu.Unlock()
 				}
-				p.loginStateMu.Unlock()
+			}()
+			created, loginErr := rt.Admin.CreateAccount(ctx, api.AccountCreateInput{
+				Proxy: proxy,
+			}, nil)
 
-				if loginErr == nil {
-					_ = p.SyncAccountToHostAuth(cbID, created)
-					p.startRuntimeAsync(rt)
+			p.loginStateMu.Lock()
+			st, ok := p.loginStates[state]
+			if ok && st != nil {
+				st.Done = true
+				if loginErr != nil {
+					st.ErrorMessage = loginErr.Error()
+				} else {
+					accCopy := created
+					st.Account = &accCopy
 				}
-			}(loginCtx, stateID, proxyURL, hostCallbackID)
-		}
+			}
+			p.loginStateMu.Unlock()
+
+			if loginErr == nil {
+				_ = p.SyncAccountToHostAuth(cbID, created)
+				p.startRuntimeAsync(rt)
+			}
+		}(loginCtx, stateID, proxyURL, hostCallbackID)
 	}
 
 	origin := resolveHostOrigin(req.BaseURL)
@@ -480,7 +487,7 @@ func (p *Plugin) handleAuthLoginPoll(raw []byte) (any, error) {
 		}
 	}
 
-	accounts, err := rt.Admin.Accounts(p.ctx)
+	accounts, err := rt.Admin.Accounts(p.pluginCtx())
 	if err != nil {
 		return nil, err
 	}
@@ -532,9 +539,10 @@ func (p *Plugin) handleAuthRefresh(raw []byte) (any, error) {
 		return nil, err
 	}
 
+	ctx := p.pluginCtx()
 	accountID := extractAccountIDFromAuth(req.StorageJSON, req.Metadata, req.Attributes)
 	if accountID == "" {
-		accounts, _ := rt.Admin.Accounts(p.ctx)
+		accounts, _ := rt.Admin.Accounts(ctx)
 		if len(accounts) > 0 {
 			accountID = accounts[0].ID
 		}
@@ -554,9 +562,9 @@ func (p *Plugin) handleAuthRefresh(raw []byte) (any, error) {
 	}
 
 	if existing, ok := rt.Pool().AccountByID(accountID); !ok || existing == nil || existing.State != aistudio.AccountAuthRequired {
-		_, _ = rt.RefreshAccountModels(p.ctx, accountID)
+		_, _ = rt.RefreshAccountModels(ctx, accountID)
 	}
-	accounts, _ := rt.Admin.Accounts(p.ctx)
+	accounts, _ := rt.Admin.Accounts(ctx)
 	for _, acc := range accounts {
 		if strings.EqualFold(acc.ID, accountID) {
 			authData, err := p.buildAuthDataForAccountWithExisting(rt, acc, req.StorageJSON, req.Metadata, req.Attributes)
@@ -856,7 +864,7 @@ func (p *Plugin) SyncAllAccountsToHostDir(rt *app.PluginRuntime) {
 	if rt == nil {
 		return
 	}
-	accounts, err := rt.Admin.Accounts(p.ctx)
+	accounts, err := rt.Admin.Accounts(p.pluginCtx())
 	if err != nil {
 		return
 	}
@@ -870,7 +878,7 @@ func (p *Plugin) SyncAllAccountsToHostDir(rt *app.PluginRuntime) {
 func (p *Plugin) setHostAuthFilesDisabled(rt *app.PluginRuntime, forceDisabled bool) {
 	enabledByAccount := make(map[string]bool)
 	if rt != nil {
-		if accounts, err := rt.Admin.Accounts(p.ctx); err == nil {
+		if accounts, err := rt.Admin.Accounts(p.pluginCtx()); err == nil {
 			for _, acc := range accounts {
 				accKey := strings.ToLower(strings.TrimSpace(acc.ID))
 				enabledByAccount[accKey] = acc.Enabled
@@ -973,7 +981,7 @@ func (p *Plugin) syncDegradedAccountIfChanged(callbackID string, rt *app.PluginR
 	p.unhealthySynced[accountID] = curState
 	p.unhealthySyncMu.Unlock()
 
-	accounts, err := rt.Admin.Accounts(p.ctx)
+	accounts, err := rt.Admin.Accounts(p.pluginCtx())
 	if err != nil {
 		return
 	}

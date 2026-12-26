@@ -18,7 +18,11 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-const mcpProtocolVersion = "2025-06-18"
+const (
+	mcpProtocolVersion     = "2025-06-18"
+	mcpHTTPClientTimeout   = 60 * time.Second
+	mcpMaxJSONResponseSize = 16 << 20 // 16 MiB 单次 JSON-RPC 响应上限，防止恶意节点打爆内存
+)
 
 // mcpToolAnnotations 是 MCP 工具声明中的行为提示
 type mcpToolAnnotations struct {
@@ -108,7 +112,7 @@ func (s *server) mcpOutboundValidator() outboundValidator {
 // connectMCP 经管理员白名单与 SSRF 校验后连接 MCP 服务器并完成初始化握手，连接错误以随后调用的方法名说明
 func (s *server) connectMCP(ctx context.Context, server aistudio.MCPServer, method string) (*mcpClient, error) {
 	validator := s.mcpOutboundValidator()
-	endpoint, _, err := validator.validateURL(ctx, server.URL)
+	endpoint, err := validator.validateURLPolicy(server.URL)
 	if err != nil {
 		return nil, fmt.Errorf("mcp server %q url: %w", server.Name, err)
 	}
@@ -123,7 +127,7 @@ func (s *server) connectMCP(ctx context.Context, server aistudio.MCPServer, meth
 		transport: base,
 		protocol:  mcpProtocolVersion,
 	}
-	httpClient := validator.newHTTPClientWithBase(0, base, func(inner http.RoundTripper) http.RoundTripper {
+	httpClient := validator.newHTTPClientWithTransport(mcpHTTPClientTimeout, base, func(inner http.RoundTripper) http.RoundTripper {
 		return mcpHeaderTransport{base: inner, origin: endpoint, headers: server.Headers}
 	})
 	baseCheck := httpClient.CheckRedirect
@@ -255,9 +259,12 @@ func (c *mcpClient) call(ctx context.Context, method string, params any) (json.R
 		}
 		return msg.Result, sessionID, nil
 	}
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, mcpMaxJSONResponseSize+1))
 	if err != nil {
 		return nil, sessionID, err
+	}
+	if len(raw) > mcpMaxJSONResponseSize {
+		return nil, sessionID, fmt.Errorf("mcp response exceeds %d bytes", mcpMaxJSONResponseSize)
 	}
 	var msg mcpRPCResponse
 	if err := json.Unmarshal(raw, &msg); err != nil {

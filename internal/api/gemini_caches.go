@@ -324,7 +324,7 @@ func (s *server) handleGeminiCacheCreate(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	if err := inlineRemoteMedia(r.Context(), cached.Contents); err != nil {
+	if err := s.inlineRemoteMedia(r.Context(), cached.Contents); err != nil {
 		if shouldWriteRequestError(r, err) {
 			writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		}

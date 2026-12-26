@@ -103,7 +103,8 @@ func cliproxyPluginInit(host *C.cliproxy_host_api, out *C.cliproxy_plugin_api) C
 	if host == nil || out == nil || uint32(host.abi_version) != pluginabi.ABIVersion {
 		return -1
 	}
-	hostAPI.Store(host)
+	copied := *host
+	hostAPI.Store(&copied)
 	getPlugin().SetHostCall(callHostABI)
 	C.fill_plugin_api(out)
 	return 0
@@ -214,11 +215,16 @@ func callHostABI(method string, payload []byte) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("host call %s returned code %d", method, int(rc))
 	}
+	if response.ptr != nil {
+		defer C.invoke_host_free(host, response.ptr, response.len)
+	}
 	if response.ptr == nil || response.len == 0 {
 		return json.Marshal(pluginabi.Envelope{OK: true})
 	}
-	defer C.invoke_host_free(host, response.ptr, response.len)
-	return C.GoBytes(response.ptr, C.int(response.len)), nil
+	n := int(response.len)
+	out := make([]byte, n)
+	copy(out, unsafe.Slice((*byte)(response.ptr), n))
+	return out, nil
 }
 
 func main() {}

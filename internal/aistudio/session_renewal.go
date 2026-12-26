@@ -82,7 +82,7 @@ func bootstrapStartURL(authUser int) string {
 	if authUser > 0 {
 		pagePath = fmt.Sprintf("/u/%d/prompts/new_chat", authUser)
 	}
-	target := aiStudioOrigin + pagePath
+	target := url.QueryEscape(aiStudioOrigin + pagePath)
 	return "https://accounts.google.com/ServiceLogin?passive=1209600&continue=" + target + "&followup=" + target + "&ltmpl=aistudio"
 }
 
@@ -125,11 +125,11 @@ func (runtime *goWAARuntime) rotateSessionCookies(ctx context.Context) (RotateCo
 			batches = append(batches, CookieBatch{RequestURL: rotateCookiesPageURL, Headers: pageCookies})
 		}
 		if err := classifySessionStatus(pageResp.StatusCode, pageResp.Header.Get("Location"), "Cookie 轮换页"); err != nil {
-			return RotateCookiesResult{}, err
+			return RotateCookiesResult{Batches: batches}, err
 		}
 		parsedBody, parsedInterval, ok := parseRotatePageInit(pageBody)
 		if !ok {
-			return RotateCookiesResult{}, errors.New("Cookie 轮换页缺少 init 参数")
+			return RotateCookiesResult{Batches: batches}, errors.New("Cookie 轮换页缺少 init 参数")
 		}
 		body = parsedBody
 		if parsedInterval >= minRotateInterval {
@@ -141,9 +141,9 @@ func (runtime *goWAARuntime) rotateSessionCookies(ctx context.Context) (RotateCo
 	}
 
 	if cookieHeader, err := runtime.cookies().CookieHeader(rotateCookiesURL, time.Now()); err != nil {
-		return RotateCookiesResult{}, err
+		return RotateCookiesResult{Batches: batches}, err
 	} else if cookieHeader == "" {
-		return RotateCookiesResult{}, ErrSessionSignedOut
+		return RotateCookiesResult{Batches: batches}, ErrSessionSignedOut
 	}
 	postHeaders := http.Header{}
 	postHeaders.Set("Accept", "*/*")
@@ -159,12 +159,12 @@ func (runtime *goWAARuntime) rotateSessionCookies(ctx context.Context) (RotateCo
 
 	rotResp, err := runtime.do(ctx, http.MethodPost, rotateCookiesURL, []byte(body), postHeaders)
 	if err != nil {
-		return RotateCookiesResult{}, fmt.Errorf("调用 RotateCookies: %w", err)
+		return RotateCookiesResult{Batches: batches}, fmt.Errorf("调用 RotateCookies: %w", err)
 	}
 	rotBody, readErr := io.ReadAll(io.LimitReader(rotResp.Body, 256<<10))
 	rotResp.Body.Close()
 	if readErr != nil {
-		return RotateCookiesResult{}, fmt.Errorf("读取 RotateCookies 响应: %w", readErr)
+		return RotateCookiesResult{Batches: batches}, fmt.Errorf("读取 RotateCookies 响应: %w", readErr)
 	}
 	rotCookies := rotResp.Header.Values("Set-Cookie")
 	if len(rotCookies) > 0 {
@@ -186,7 +186,7 @@ func (runtime *goWAARuntime) rotateSessionCookies(ctx context.Context) (RotateCo
 		runtime.session.mu.Lock()
 		runtime.session.rotateBody = ""
 		runtime.session.mu.Unlock()
-		return RotateCookiesResult{}, err
+		return RotateCookiesResult{Batches: batches, Interval: interval, IssuedSIDTS: issuedSIDTS}, err
 	}
 	return RotateCookiesResult{
 		Batches:     batches,

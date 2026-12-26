@@ -195,11 +195,29 @@ func (cx *Context) takeError() error {
 	return err
 }
 
+func copyCBytes(ptr unsafe.Pointer, size C.size_t) []byte {
+	if ptr == nil || size == 0 {
+		return []byte{}
+	}
+	n := int(size)
+	out := make([]byte, n)
+	copy(out, unsafe.Slice((*byte)(ptr), n))
+	return out
+}
+
+func copyCString(ptr *C.char, size C.size_t) string {
+	if ptr == nil || size == 0 {
+		return ""
+	}
+	n := int(size)
+	return string(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), n))
+}
+
 // fromC 把 mz_value 转为 Value 并释放其字符串
 func fromC(value *C.mz_value) Value {
 	result := Value{Kind: Kind(value.kind), Bool: bool(value.boolean), Number: float64(value.number), Handle: Handle(value.handle)}
 	if result.Kind == KindString {
-		result.String = C.GoStringN(value.str, C.int(value.len))
+		result.String = copyCString(value.str, value.len)
 		C.mz_free(unsafe.Pointer(value.str))
 	}
 	return result
@@ -347,7 +365,7 @@ func (cx *Context) RunSnapshot(started, pace, limit float64, runner, snapshotFn 
 		CPUMS:    float64(raw.cpu_ms),
 	}
 	if raw.proof != nil {
-		res.Proof = C.GoStringN(raw.proof, C.int(raw.proof_len))
+		res.Proof = copyCString(raw.proof, raw.proof_len)
 		C.mz_free(unsafe.Pointer(raw.proof))
 	}
 	if !ok {
@@ -644,7 +662,7 @@ func (call *Call) ArgBytes(index int) ([]byte, bool) {
 		return nil, false
 	}
 	defer C.mz_free(unsafe.Pointer(data))
-	return C.GoBytes(unsafe.Pointer(data), C.int(size)), true
+	return copyCBytes(unsafe.Pointer(data), size), true
 }
 
 func (call *Call) Return(value Value) {
@@ -694,10 +712,20 @@ func mzGoWakeAsync(id C.uintptr_t) {
 
 //export mzGoNative
 func mzGoNative(id C.uintptr_t, native C.int32_t, raw *C.mz_call) C.bool {
-	value, _ := contexts.Load(uintptr(id))
-	context := value.(*Context)
+	value, ok := contexts.Load(uintptr(id))
+	if !ok {
+		return false
+	}
+	context, ok := value.(*Context)
+	if !ok || context == nil {
+		return false
+	}
+	idx := int(native)
+	if idx < 0 || idx >= len(context.natives) {
+		return false
+	}
 	call := &Call{c: raw, context: context}
-	fn := context.natives[native]
+	fn := context.natives[idx]
 	if fn == nil {
 		return true
 	}

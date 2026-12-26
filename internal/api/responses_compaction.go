@@ -396,7 +396,7 @@ func (s *server) compactionSummary(ctx context.Context, request responsesRequest
 		return "", nil, err
 	}
 	generate = s.prepareSearch(generate)
-	if err := inlineRemoteMedia(ctx, generate.Contents); err != nil {
+	if err := s.inlineRemoteMedia(ctx, generate.Contents); err != nil {
 		return "", nil, err
 	}
 	return s.generateCompactionSummary(ctx, generate, fmt.Sprintf(compactionInstructions, prompt))
@@ -502,7 +502,7 @@ func (s *server) storeCompaction(ctx context.Context, id string, request respons
 	window, _ := json.Marshal(append(slices.Clone(retained), encodedItem))
 	input := splitResponsesInput(window)
 	contents, inlineInstructions, err := responsesContents(input)
-	if err != nil || inlineRemoteMedia(ctx, contents) != nil {
+	if err != nil || s.inlineRemoteMedia(ctx, contents) != nil {
 		return
 	}
 	prepared.contents = contents

@@ -4,6 +4,8 @@ package resample
 import (
 	"encoding/binary"
 	"math"
+	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -17,27 +19,91 @@ const (
 	phases = 1024
 	// blockOutputs 为每次交给内核的输出数下限
 	blockOutputs = 1024
+	// maxExactCoefElems 限制精确相位系数表元素数上限（~8 MiB），防止极端下采样比触发 OOM
+	maxExactCoefElems = 2 * 1024 * 1024
+	// maxFilterTaps 限制极端畸形下采样比下的抽头上限，防止单次分配上 GB 系数表
+	maxFilterTaps = 16384
+	// maxCachedFilters 限制只读多相滤波器缓存条目数，防止恶意动态采样率造成缓存无限增长
+	maxCachedFilters = 64
 )
 
 // kaiserNorm 为 Kaiser 窗中心值的倒数
 var kaiserNorm = 1 / besselI0(beta)
 
-// PCM 把 16 位小端交错 PCM 从 from Hz 转换为 to Hz，输出 ceil(帧数×to/from) 帧，第 n 帧取输入时刻 n×from/to 处的值
-func PCM(data []byte, channels, from, to int) []byte {
-	g := gcd(from, to)
-	up, down := to/g, from/g
+type filterCacheKey struct {
+	up   int
+	down int
+}
+
+var (
+	filterCache      sync.Map // map[filterCacheKey]filter
+	filterCacheCount atomic.Int32
+	interpScratch    = sync.Pool{
+		New: func() any {
+			return &interpWork{
+				rows:   make([]int32, blockOutputs),
+				starts: make([]int32, blockOutputs),
+				fracs:  make([]float32, blockOutputs),
+				a:      make([]float32, blockOutputs),
+				b:      make([]float32, blockOutputs),
+			}
+		},
+	}
+)
+
+type interpWork struct {
+	rows, starts []int32
+	fracs, a, b  []float32
+}
+
+func getOrBuildFilter(up, down int) filter {
+	key := filterCacheKey{up: up, down: down}
+	if cached, ok := filterCache.Load(key); ok {
+		return cached.(filter)
+	}
 	taps, cutoff := 2*halfTaps, bandwidth
 	if up < down {
-		taps = (2*halfTaps*down/up + 7) &^ 7
+		ratio := down / up
+		if ratio > maxFilterTaps/(2*halfTaps) {
+			taps = maxFilterTaps
+		} else {
+			taps = min(maxFilterTaps, (2*halfTaps*down/up+7)&^7)
+		}
 		cutoff = bandwidth * float64(up) / float64(down)
 	}
 	var f filter
-	if up <= phases {
+	if up <= phases && int64(up)*int64(taps) <= maxExactCoefElems {
 		f = newExact(up, down, taps, cutoff)
 	} else {
 		f = newInterpolated(up, down, taps, cutoff)
 	}
+	if filterCacheCount.Load() < maxCachedFilters {
+		if existing, loaded := filterCache.LoadOrStore(key, f); loaded {
+			return existing.(filter)
+		}
+		filterCacheCount.Add(1)
+	}
+	return f
+}
+
+// PCM 把 16 位小端交错 PCM 从 from Hz 转换为 to Hz，输出 ceil(帧数×to/from) 帧，第 n 帧取输入时刻 n×from/to 处的值
+func PCM(data []byte, channels, from, to int) []byte {
+	if channels <= 0 || from <= 0 || to <= 0 || len(data) == 0 {
+		return nil
+	}
 	frames := len(data) / 2 / channels
+	if frames == 0 {
+		return nil
+	}
+	if from == to {
+		out := make([]byte, frames*channels*2)
+		copy(out, data[:len(out)])
+		return out
+	}
+	g := gcd(from, to)
+	up, down := to/g, from/g
+	f := getOrBuildFilter(up, down)
+	taps := f.filterTaps()
 	outFrames := (frames*to + from - 1) / from
 	lead := taps/2 - 1
 	x := make([]float32, lead+frames+taps/2)
@@ -59,10 +125,12 @@ func PCM(data []byte, channels, from, to int) []byte {
 	return out
 }
 
-// filter 计算一段连续输出，x 为前补 taps/2-1 个、后补 taps/2 个零的单声道输入
+// filter 计算一段连续输出，x 为前补 taps/2-1 个、后补 taps/2 个零的单声道输入，并发只读安全
 type filter interface {
 	// block 返回 run 每次计算的输出数
 	block() int
+	// filterTaps 返回滤波器抽头数
+	filterTaps() int
 	// run 计算从第 first 个输出起的 len(y) 个输出，first 为 block 的整数倍
 	run(y, x []float32, first int)
 }
@@ -87,45 +155,45 @@ func newExact(up, down, taps int, cutoff float64) *exact {
 	return &exact{taps: taps, advance: periods * down, coef: coefficients(up, up, taps, cutoff), rows: rows, starts: starts}
 }
 
-func (f *exact) block() int { return len(f.rows) }
+func (f *exact) block() int      { return len(f.rows) }
+func (f *exact) filterTaps() int { return f.taps }
 
 func (f *exact) run(y, x []float32, first int) {
 	base := first / len(f.rows) * f.advance
 	dots(y, f.coef, x[base:], f.rows[:len(y)], f.starts[:len(y)], f.taps)
 }
 
-// interpolated 为化简输出采样率超过 phases 时的多相滤波，每个输出取相邻两个相位的点积按相位小数线性插值
+// interpolated 为化简输出采样率超过 phases 时的多相滤波，只读系数表可在多协程间共享，工作缓冲经 sync.Pool 复用
 type interpolated struct {
 	taps, up, down int
 	coef           []float32
-	rows, starts   []int32
-	fracs, a, b    []float32
 }
 
 // newInterpolated 生成 phases+1 个等距相位的系数行，最后一行是下一个输入采样的第 0 相位
 func newInterpolated(up, down, taps int, cutoff float64) *interpolated {
 	return &interpolated{
 		taps: taps, up: up, down: down, coef: coefficients(phases, phases+1, taps, cutoff),
-		rows: make([]int32, blockOutputs), starts: make([]int32, blockOutputs),
-		fracs: make([]float32, blockOutputs), a: make([]float32, blockOutputs), b: make([]float32, blockOutputs),
 	}
 }
 
-func (f *interpolated) block() int { return blockOutputs }
+func (f *interpolated) block() int      { return blockOutputs }
+func (f *interpolated) filterTaps() int { return f.taps }
 
 func (f *interpolated) run(y, x []float32, first int) {
+	work := interpScratch.Get().(*interpWork)
+	defer interpScratch.Put(work)
 	n := len(y)
 	for i := range n {
 		position := (first + i) * f.down
 		phase := position % f.up * phases
-		f.rows[i], f.starts[i] = int32(phase/f.up), int32(position/f.up)
-		f.fracs[i] = float32(float64(phase%f.up) / float64(f.up))
+		work.rows[i], work.starts[i] = int32(phase/f.up), int32(position/f.up)
+		work.fracs[i] = float32(float64(phase%f.up) / float64(f.up))
 	}
-	a, b := f.a[:n], f.b[:n]
-	dots(a, f.coef, x, f.rows[:n], f.starts[:n], f.taps)
-	dots(b, f.coef[f.taps:], x, f.rows[:n], f.starts[:n], f.taps)
+	a, b := work.a[:n], work.b[:n]
+	dots(a, f.coef, x, work.rows[:n], work.starts[:n], f.taps)
+	dots(b, f.coef[f.taps:], x, work.rows[:n], work.starts[:n], f.taps)
 	for i := range y {
-		y[i] = a[i] + float32(f.fracs[i]*(b[i]-a[i]))
+		y[i] = a[i] + float32(work.fracs[i]*(b[i]-a[i]))
 	}
 }
 

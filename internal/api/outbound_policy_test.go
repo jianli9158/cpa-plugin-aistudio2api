@@ -249,11 +249,16 @@ func TestOutboundValidatorBlocksDNSRebindingAndMixedPrivateIPs(t *testing.T) {
 			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
 		},
 	}
+	targetURL := "http://rebind.trusted.example:" + victimURL.Port() + "/mcp"
+	// Pre-flight validateURL consumes call 1 (returns public IP); dial-time lookup (call 2) flips to 127.0.0.1.
+	if _, _, err := rebindingValidator.validateURL(t.Context(), targetURL); err != nil {
+		t.Fatalf("pre-flight validateURL unexpected error: %v", err)
+	}
 	client, err := rebindingValidator.newHTTPClient(0, nil)
 	if err != nil {
 		t.Fatalf("newHTTPClient: %v", err)
 	}
-	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://rebind.trusted.example:"+victimURL.Port()+"/mcp", nil)
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, targetURL, nil)
 	resp, err := client.Do(req)
 	if resp != nil {
 		resp.Body.Close()

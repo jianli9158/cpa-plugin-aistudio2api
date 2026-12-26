@@ -787,7 +787,14 @@ func (d *NativeLoginDriver) Verify(ctx context.Context, request AccountVerifyReq
 	if err != nil {
 		return true, fmt.Errorf("创建隔离 Chrome 验证目录失败: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(userDataDir) }()
+	defer func() {
+		for range 6 {
+			if err := os.RemoveAll(userDataDir); err == nil {
+				return
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+	}()
 
 	args := []string{
 		"--user-data-dir=" + userDataDir,
@@ -944,7 +951,7 @@ func (d *NativeLoginDriver) Verify(ctx context.Context, request AccountVerifyReq
 			if targets[i].Type != "page" || targets[i].WebSocketDebuggerURL == "" {
 				continue
 			}
-			if strings.Contains(targets[i].URL, "aistudio.google.com") {
+			if isAIStudioHostURL(targets[i].URL) {
 				page = &targets[i]
 				break
 			}
@@ -957,7 +964,7 @@ func (d *NativeLoginDriver) Verify(ctx context.Context, request AccountVerifyReq
 		}
 		pageURL := strings.TrimSpace(page.URL)
 		isVerify := isChromeVerifyURL(pageURL)
-		isApp := strings.Contains(pageURL, "aistudio.google.com") && !isVerify
+		isApp := isAIStudioHostURL(pageURL) && !isVerify
 		if isVerify {
 			sawVerifyPage = true
 			checkedAppPage = false
@@ -994,6 +1001,14 @@ func (d *NativeLoginDriver) Verify(ctx context.Context, request AccountVerifyReq
 		case <-time.After(400 * time.Millisecond):
 		}
 	}
+}
+
+func isAIStudioHostURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Hostname(), "aistudio.google.com")
 }
 
 func isChromeVerifyURL(raw string) bool {

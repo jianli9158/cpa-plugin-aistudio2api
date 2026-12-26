@@ -248,7 +248,11 @@ func (p *ProxyPool) Binding(accountID string) string {
 		return ""
 	}
 	p.pool.mu.Lock()
-	account := p.pool.byID[strings.TrimSpace(accountID)]
+	trimmedID := strings.TrimSpace(accountID)
+	account := p.pool.byID[trimmedID]
+	if account == nil {
+		account = p.pool.byID[strings.ToLower(trimmedID)]
+	}
 	p.pool.mu.Unlock()
 	if account == nil || strings.TrimSpace(account.Config.Proxy) != "" {
 		return ""

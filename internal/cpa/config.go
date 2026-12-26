@@ -11,9 +11,25 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func expandTildePath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if trimmed == "~" {
+				return home
+			}
+			return filepath.Join(home, trimmed[2:])
+		}
+	}
+	return trimmed
+}
+
 const (
 	PluginID      = "aistudio2api"
-	PluginVersion = "1.3.4"
+	PluginVersion = "1.3.5"
 	ProviderID    = "aistudio2api"
 )
 
@@ -269,11 +285,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 			dataDir = filepath.Join(".", "data", "aistudio2api")
 		}
 	}
-	if strings.HasPrefix(dataDir, "~/") {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			dataDir = filepath.Join(home, dataDir[2:])
-		}
-	}
+	dataDir = expandTildePath(dataDir)
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		legacyInAuthDir := filepath.Join(home, ".cli-proxy-api", "aistudio2api")
 		if filepath.Clean(dataDir) == filepath.Clean(legacyInAuthDir) {
@@ -287,11 +299,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 	if accountsDir == "" {
 		accountsDir = filepath.Join(dataDir, "accounts")
 	}
-	if strings.HasPrefix(accountsDir, "~/") {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			accountsDir = filepath.Join(home, accountsDir[2:])
-		}
-	}
+	accountsDir = expandTildePath(accountsDir)
 	_ = os.MkdirAll(accountsDir, 0o700)
 
 	waaBackend := strings.ToLower(strings.TrimSpace(pcfg.WAABackend))
@@ -320,15 +328,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 	if camoufoxPath == "" {
 		camoufoxPath = strings.TrimSpace(os.Getenv("AISTUDIO2API_CAMOUFOX_PATH"))
 	}
-	if camoufoxPath == "~" || strings.HasPrefix(camoufoxPath, "~/") || strings.HasPrefix(camoufoxPath, `~\`) {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			if camoufoxPath == "~" {
-				camoufoxPath = home
-			} else {
-				camoufoxPath = filepath.Join(home, camoufoxPath[2:])
-			}
-		}
-	}
+	camoufoxPath = expandTildePath(camoufoxPath)
 	pcfg.CamoufoxPath = camoufoxPath
 
 	warmWorkers := 2

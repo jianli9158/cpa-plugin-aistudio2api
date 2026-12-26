@@ -1283,7 +1283,7 @@ function renderAccounts(accounts, cooldowns) {
     if (editingProxyAccountId === acc.id) {
       proxyCell =
         '<div class="proxy-editor">' +
-          '<input type="text" id="proxyInput_' + escapeHtml(acc.id) + '" value="' + escapeHtml(editingProxyDraft) + '" placeholder="' + escapeHtml(t('http://127.0.0.1:7890 (留空直连)')) + '" style="width:195px; padding:5px 9px; font-size:12px;" />' +
+          '<input type="text" id="proxyInput_' + escapeHtml(acc.id) + '" data-proxy-draft="1" value="' + escapeHtml(editingProxyDraft) + '" placeholder="' + escapeHtml(t('http://127.0.0.1:7890 (留空直连)')) + '" style="width:195px; padding:5px 9px; font-size:12px;" />' +
           '<button class="success sm" data-action="save-proxy" data-id="' + escapeHtml(acc.id) + '">' + escapeHtml(t('保存')) + '</button>' +
           '<button class="secondary sm" data-action="clear-proxy" data-id="' + escapeHtml(acc.id) + '">' + escapeHtml(t('直连')) + '</button>' +
           '<button class="secondary sm" data-action="cancel-proxy">' + escapeHtml(t('取消')) + '</button>' +
@@ -1333,7 +1333,7 @@ function renderAccounts(accounts, cooldowns) {
       );
     }
     if (acc.state === 'restricted' && rawMsg) {
-      const urlMatch = rawMsg.match(/https:\/\/[^\s)]+/);
+      const urlMatch = rawMsg.match(/https:\/\/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+/);
       const linkHtml = urlMatch
         ? '<div style="margin-top:4px;"><a href="' + escapeHtml(urlMatch[0]) + '" target="_blank" rel="noopener noreferrer" style="color:#93c5fd; font-size:11px; text-decoration:underline;">' + t('打开官网页面查看 / 验证 &rarr;') + '</a></div>'
         : '';
@@ -1938,6 +1938,12 @@ if (mgmtKeyEl) {
     if (e.key === 'Enter') saveKeyAndReload();
   });
 }
+
+document.addEventListener('input', e => {
+  if (e.target && e.target.dataset && e.target.dataset.proxyDraft === '1') {
+    editingProxyDraft = e.target.value;
+  }
+});
 
 document.addEventListener('click', e => {
   const btn = e.target.closest('[data-action]');

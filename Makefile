@@ -11,7 +11,7 @@ ifeq ($(GOOS),darwin)
 else ifeq ($(GOOS),windows)
   EXT := .dll
   SM_PLATFORM := $(GOOS)-$(GOARCH)
-  EXTLDFLAGS :=
+  EXTLDFLAGS := -Wl,$(CURDIR)/cmd/aistudio2api-plugin/exports_windows.def -Wl,--gc-sections
 else
   EXT := .so
   EXTLDFLAGS := -Wl,--version-script=$(CURDIR)/cmd/aistudio2api-plugin/exports_linux.map -Wl,--gc-sections
@@ -44,14 +44,24 @@ all: build
 
 spidermonkey:
 	@if [ ! -d "$(SPIDERMONKEY_DIR)/lib" ] || [ "$$(cat "$(SPIDERMONKEY_DIR)/.version" 2>/dev/null)" != "$(SPIDERMONKEY_VERSION)" ]; then \
-		rm -rf "$(SPIDERMONKEY_DIR)"; \
-		mkdir -p "$(SPIDERMONKEY_DIR)"; \
-		curl -fsSL "$(SM_URL)" | tar -xz -C "$(SPIDERMONKEY_DIR)"; \
-		printf '%s\n' "$(SPIDERMONKEY_VERSION)" > "$(SPIDERMONKEY_DIR)/.version"; \
+		tmp_dir="$(SPIDERMONKEY_DIR).tmp"; \
+		tmp_tgz="$(SPIDERMONKEY_DIR).tar.gz"; \
+		rm -rf "$$tmp_dir" "$$tmp_tgz" && mkdir -p "$$tmp_dir" && \
+		curl -fsSL --retry 3 -o "$$tmp_tgz" "$(SM_URL)" && \
+		tar -xzf "$$tmp_tgz" -C "$$tmp_dir" && \
+		rm -f "$$tmp_tgz" && \
+		printf '%s\n' "$(SPIDERMONKEY_VERSION)" > "$$tmp_dir/.version" && \
+		rm -rf "$(SPIDERMONKEY_DIR)" && mv "$$tmp_dir" "$(SPIDERMONKEY_DIR)"; \
 	fi
-	@if [ ! -d "$(LIBWEBP_DIR)/lib" ]; then \
-		mkdir -p "$(LIBWEBP_DIR)"; \
-		curl -fsSL "$(WEBP_URL)" | tar -xz -C "$(LIBWEBP_DIR)"; \
+	@if [ ! -d "$(LIBWEBP_DIR)/lib" ] || [ "$$(cat "$(LIBWEBP_DIR)/.version" 2>/dev/null)" != "$(LIBWEBP_VERSION)" ]; then \
+		tmp_dir="$(LIBWEBP_DIR).tmp"; \
+		tmp_tgz="$(LIBWEBP_DIR).tar.gz"; \
+		rm -rf "$$tmp_dir" "$$tmp_tgz" && mkdir -p "$$tmp_dir" && \
+		curl -fsSL --retry 3 -o "$$tmp_tgz" "$(WEBP_URL)" && \
+		tar -xzf "$$tmp_tgz" -C "$$tmp_dir" && \
+		rm -f "$$tmp_tgz" && \
+		printf '%s\n' "$(LIBWEBP_VERSION)" > "$$tmp_dir/.version" && \
+		rm -rf "$(LIBWEBP_DIR)" && mv "$$tmp_dir" "$(LIBWEBP_DIR)"; \
 	fi
 
 build: spidermonkey
@@ -66,9 +76,11 @@ test: spidermonkey
 		CGO_CPPFLAGS="-I$(SPIDERMONKEY_DIR)/include -I$(LIBWEBP_DIR)/include" \
 		CGO_LDFLAGS="-L$(SPIDERMONKEY_DIR)/lib -L$(LIBWEBP_DIR)/lib" && \
 	go vet ./... && \
-	go test ./internal/aistudio ./internal/api ./internal/app ./internal/base64simd ./internal/camoufoxnative ./internal/config ./internal/cpa ./internal/imagecodec/... ./internal/jsonscan ./internal/proxydial ./internal/resample ./internal/waa/...
+	go test ./internal/aistudio ./internal/api ./internal/app ./internal/base64simd ./internal/camoufoxnative ./internal/config ./internal/cpa ./internal/i18n ./internal/imagecodec/... ./internal/jsonscan ./internal/proxydial ./internal/resample ./internal/waa/...
 
+INSTALL_DIR ?= $(HOME)/Library/Application Support/com.cpa.gui/cpa-core/plugins/$(GOOS)/$(GOARCH)
 install: build
-	cp -f $(OUT_FILE) "/Users/jianli/Library/Application Support/com.cpa.gui/cpa-core/plugins/darwin/arm64/aistudio2api.dylib"
+	mkdir -p "$(INSTALL_DIR)"
+	cp -f $(OUT_FILE) "$(INSTALL_DIR)/aistudio2api$(EXT)"
 clean:
 	rm -rf dist

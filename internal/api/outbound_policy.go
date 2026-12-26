@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/proxydial"
 )
 
 // errOutboundBlocked marks outbound requests rejected by administrator allowlist or SSRF IP/redirect policy.
@@ -372,18 +374,26 @@ func (v outboundValidator) resolveAndCheckHost(ctx context.Context, rawHost stri
 	return validated, nil
 }
 
-func (v outboundValidator) validateURL(ctx context.Context, rawURL string) (*url.URL, []netip.Addr, error) {
+func (v outboundValidator) validateURLPolicy(rawURL string) (*url.URL, error) {
 	parsed, err := validateHTTPURLSyntax(rawURL)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if v.requireAllowlist {
 		if v.allowlist.IsEmpty() {
-			return nil, nil, fmt.Errorf("%w: %s outbound connections are disabled by default; configure %s to allow trusted hosts", errOutboundBlocked, v.kind, v.configKey)
+			return nil, fmt.Errorf("%w: %s outbound connections are disabled by default; configure %s to allow trusted hosts", errOutboundBlocked, v.kind, v.configKey)
 		}
 		if !v.allowlist.Allows(parsed) {
-			return nil, nil, fmt.Errorf("%w: %s destination %q is not in %s", errOutboundBlocked, v.kind, parsed.Scheme+"://"+parsed.Host, v.configKey)
+			return nil, fmt.Errorf("%w: %s destination %q is not in %s", errOutboundBlocked, v.kind, parsed.Scheme+"://"+parsed.Host, v.configKey)
 		}
+	}
+	return parsed, nil
+}
+
+func (v outboundValidator) validateURL(ctx context.Context, rawURL string) (*url.URL, []netip.Addr, error) {
+	parsed, err := v.validateURLPolicy(rawURL)
+	if err != nil {
+		return nil, nil, err
 	}
 	ips, err := v.resolveAndCheckHost(ctx, parsed.Hostname())
 	if err != nil {
@@ -393,41 +403,55 @@ func (v outboundValidator) validateURL(ctx context.Context, rawURL string) (*url
 }
 
 type validatedOutboundTransport struct {
-	base      http.RoundTripper
-	validator outboundValidator
+	base                 http.RoundTripper
+	validator            outboundValidator
+	skipRoundTripResolve bool
 }
 
 func (t validatedOutboundTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	if request == nil || request.URL == nil {
 		return nil, fmt.Errorf("%w: missing request URL", errOutboundBlocked)
 	}
-	if _, _, err := t.validator.validateURL(request.Context(), request.URL.String()); err != nil {
-		return nil, err
+	if t.skipRoundTripResolve {
+		if _, err := t.validator.validateURLPolicy(request.URL.String()); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, _, err := t.validator.validateURL(request.Context(), request.URL.String()); err != nil {
+			return nil, err
+		}
 	}
 	return t.base.RoundTrip(request)
+}
+
+func (v outboundValidator) activeProxyFunc() (func(*http.Request) (*url.URL, error), error) {
+	if v.egressProxy != nil {
+		if proxyRaw := strings.TrimSpace(v.egressProxy()); proxyRaw != "" {
+			proxyURL, err := url.Parse(proxyRaw)
+			if err != nil {
+				return nil, fmt.Errorf("%s egress proxy: %w", v.kind, err)
+			}
+			return http.ProxyURL(proxyURL), nil
+		}
+		return nil, nil
+	}
+	if v.envProxy {
+		return http.ProxyFromEnvironment, nil
+	}
+	return nil, nil
 }
 
 func (v outboundValidator) newTransport() (*http.Transport, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSHandshakeTimeout = 10 * time.Second
 	transport.ResponseHeaderTimeout = 30 * time.Second
-
-	var explicitProxyAddr string
-	if v.egressProxy != nil {
-		transport.Proxy = nil
-		if proxyRaw := strings.TrimSpace(v.egressProxy()); proxyRaw != "" {
-			proxyURL, err := url.Parse(proxyRaw)
-			if err != nil {
-				return nil, fmt.Errorf("%s egress proxy: %w", v.kind, err)
-			}
-			transport.Proxy = http.ProxyURL(proxyURL)
-			explicitProxyAddr = proxyHostPort(proxyURL)
-		}
-	} else if !v.envProxy {
-		transport.Proxy = nil
+	proxyFunc, err := v.activeProxyFunc()
+	if err != nil {
+		return nil, err
 	}
+	// 由自定义 DialContext 统一完成 DNS 解析、公网 IP 校验以及代理建连，避免代理端二次 DNS 解析造成 DNS Rebinding 绕过。
+	transport.Proxy = nil
 
-	proxyDialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	directDialer := &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -441,12 +465,6 @@ func (v outboundValidator) newTransport() (*http.Transport, error) {
 	}
 
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		if explicitProxyAddr != "" && address == explicitProxyAddr {
-			return proxyDialer.DialContext(ctx, network, address)
-		}
-		if v.envProxy && remoteMediaProxy(address) {
-			return proxyDialer.DialContext(ctx, network, address)
-		}
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid dial target %q", errOutboundBlocked, address)
@@ -455,9 +473,31 @@ func (v outboundValidator) newTransport() (*http.Transport, error) {
 		if err != nil {
 			return nil, err
 		}
+		var proxyURL *url.URL
+		if proxyFunc != nil {
+			scheme := "https"
+			if port == "80" {
+				scheme = "http"
+			}
+			proxyURL, err = proxyFunc(&http.Request{URL: &url.URL{Scheme: scheme, Host: address}})
+			if err != nil {
+				return nil, fmt.Errorf("%s egress proxy: %w", v.kind, err)
+			}
+		}
+		var dialer interface {
+			DialContext(context.Context, string, string) (net.Conn, error)
+		} = directDialer
+		if proxyURL != nil {
+			pDialer, pErr := proxydial.Dialer(proxyURL)
+			if pErr != nil {
+				return nil, fmt.Errorf("%s egress proxy: %w", v.kind, pErr)
+			}
+			dialer = pDialer
+		}
 		var lastErr error
 		for _, ip := range ips {
-			conn, dialErr := directDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			// 无论直连还是经 HTTP/SOCKS 代理建连，都仅向校验后的公网 IP 字面量发起连接，彻底消除代理侧 DNS Rebinding。
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
@@ -474,11 +514,19 @@ func (v outboundValidator) newHTTPClient(timeout time.Duration, wrap func(http.R
 	if err != nil {
 		return nil, err
 	}
-	return v.newHTTPClientWithBase(timeout, transport, wrap), nil
+	return v.newHTTPClientWithTransport(timeout, transport, wrap), nil
+}
+
+func (v outboundValidator) newHTTPClientWithTransport(timeout time.Duration, base *http.Transport, wrap func(http.RoundTripper) http.RoundTripper) *http.Client {
+	return v.newHTTPClientInternal(timeout, base, wrap, true)
 }
 
 func (v outboundValidator) newHTTPClientWithBase(timeout time.Duration, base http.RoundTripper, wrap func(http.RoundTripper) http.RoundTripper) *http.Client {
-	rt := http.RoundTripper(validatedOutboundTransport{base: base, validator: v})
+	return v.newHTTPClientInternal(timeout, base, wrap, false)
+}
+
+func (v outboundValidator) newHTTPClientInternal(timeout time.Duration, base http.RoundTripper, wrap func(http.RoundTripper) http.RoundTripper, skipRoundTripResolve bool) *http.Client {
+	rt := http.RoundTripper(validatedOutboundTransport{base: base, validator: v, skipRoundTripResolve: skipRoundTripResolve})
 	if wrap != nil {
 		rt = wrap(rt)
 	}
@@ -496,7 +544,11 @@ func (v outboundValidator) newHTTPClientWithBase(timeout time.Duration, base htt
 			if len(via) >= maxRedir {
 				return fmt.Errorf("%w: stopped after %d redirects", errOutboundBlocked, maxRedir)
 			}
-			if _, _, err := v.validateURL(request.Context(), request.URL.String()); err != nil {
+			if skipRoundTripResolve {
+				if _, err := v.validateURLPolicy(request.URL.String()); err != nil {
+					return err
+				}
+			} else if _, _, err := v.validateURL(request.Context(), request.URL.String()); err != nil {
 				return err
 			}
 			if len(via) > 0 && !sameURLOrigin(request.URL, via[0].URL) {
@@ -509,16 +561,4 @@ func (v outboundValidator) newHTTPClientWithBase(timeout time.Duration, base htt
 	}
 }
 
-func proxyHostPort(proxyURL *url.URL) string {
-	if proxyURL == nil {
-		return ""
-	}
-	port := proxyURL.Port()
-	if port == "" {
-		port = proxyDefaultPorts[strings.ToLower(proxyURL.Scheme)]
-	}
-	if proxyURL.Hostname() == "" || port == "" {
-		return ""
-	}
-	return net.JoinHostPort(proxyURL.Hostname(), port)
-}
+

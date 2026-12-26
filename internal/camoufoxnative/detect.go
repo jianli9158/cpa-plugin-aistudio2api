@@ -226,8 +226,15 @@ func inspectBuild(executable string, hostOS string, allowAnyName bool) (BuildInf
 	if !allowAnyName && !nameOK && !metaCamoufox {
 		return BuildInfo{}, fmt.Errorf("不是 Camoufox 可执行文件: %s", filepath.Base(absolute))
 	}
-	// 非 Camoufox 的普通 Firefox（如 Playwright firefox-*）：无 camoufox 名称且无 camoufox.cfg/properties.json/Vendor=Camoufox
-	if !allowAnyName && !metaCamoufox {
+	// 即使显式指定 camoufox_path（allowAnyName=true），也不允许放行无 Camoufox 特征的普通 Firefox，
+	// 避免在缺失 CAMOU_CONFIG 指纹注入保护的情况下裸奔启动。
+	if !metaCamoufox && !nameOK {
+		if appName != "" && !strings.EqualFold(appName, "camoufox") {
+			return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（检测到 %s，缺少 Camoufox 特征文件）", appName)
+		}
+		return BuildInfo{}, fmt.Errorf("不是 Camoufox 可执行文件: %s", filepath.Base(absolute))
+	}
+	if !metaCamoufox {
 		if iniErr != nil || (appName != "" && !strings.EqualFold(appName, "camoufox")) {
 			return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%s）", appName)
 		}
@@ -663,8 +670,71 @@ func sortInstallations(items []LocalInstallation) {
 			}
 			return 1
 		}
-		return strings.Compare(b.Version, a.Version)
+		return compareReleaseVersionsDesc(a.Version, b.Version)
 	})
+}
+
+// compareReleaseVersionsDesc 按数值分段降序比较版本号（例如 159.0-beta.44 > 159.0-beta.9）
+func compareReleaseVersionsDesc(a, b string) int {
+	pa := splitVersionTokens(a)
+	pb := splitVersionTokens(b)
+	n := min(len(pa), len(pb))
+	for i := range n {
+		if pa[i].isNum && pb[i].isNum {
+			if pa[i].num != pb[i].num {
+				if pa[i].num > pb[i].num {
+					return -1
+				}
+				return 1
+			}
+			continue
+		}
+		if pa[i].raw != pb[i].raw {
+			if pa[i].raw > pb[i].raw {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(pa) != len(pb) {
+		if len(pa) > len(pb) {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+type versionToken struct {
+	raw   string
+	num   int
+	isNum bool
+}
+
+func splitVersionTokens(v string) []versionToken {
+	var tokens []versionToken
+	i := 0
+	for i < len(v) {
+		c := v[i]
+		if c == '.' || c == '-' || c == '_' || c == '+' {
+			i++
+			continue
+		}
+		start := i
+		if c >= '0' && c <= '9' {
+			for i < len(v) && v[i] >= '0' && v[i] <= '9' {
+				i++
+			}
+			val, err := strconv.Atoi(v[start:i])
+			tokens = append(tokens, versionToken{raw: v[start:i], num: val, isNum: err == nil})
+			continue
+		}
+		for i < len(v) && !(v[i] == '.' || v[i] == '-' || v[i] == '_' || v[i] == '+' || (v[i] >= '0' && v[i] <= '9')) {
+			i++
+		}
+		tokens = append(tokens, versionToken{raw: strings.ToLower(v[start:i])})
+	}
+	return tokens
 }
 
 func installationRank(item LocalInstallation) int {

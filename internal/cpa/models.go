@@ -58,7 +58,7 @@ func (p *Plugin) handleModelForAuth(raw []byte) (any, error) {
 	var authUpdate pluginapi.AuthData
 	if state, ok := extractStorageStateFromPayload(req.StorageJSON, payload); ok {
 		if rt, err := p.Runtime(); err == nil {
-			if acc, err := p.upsertAccountInRuntime(p.ctx, rt, accID, payload, state, false); err == nil && acc.ID != "" {
+			if acc, err := p.upsertAccountInRuntime(p.pluginCtx(), rt, accID, payload, state, false); err == nil && acc.ID != "" {
 				accID = strings.ToLower(strings.TrimSpace(acc.ID))
 				p.setAccountExcludedModels(accID, extractExcludedModelsFromReq(req.StorageJSON, req.Metadata, req.Attributes))
 				curTier, _ := req.Metadata["tier"].(string)
@@ -131,6 +131,9 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 			if mapped := p.resolveConfiguredModelMapping(clean); mapped != "" {
 				clean = mapped
 			}
+			if p.isModelHidden(clean) {
+				return pluginapi.ModelRouteResponse{Handled: false}, nil
+			}
 			return pluginapi.ModelRouteResponse{
 				Handled:     true,
 				TargetKind:  targetKind,
@@ -172,7 +175,7 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 
 	cfg := p.Config()
 	routeUnprefixed := boolOrDefault(cfg.RouteUnprefixedModels, true)
-	if routeUnprefixed && p.isKnownModel(model) && !p.isModelExcluded(model) {
+	if routeUnprefixed && p.hasReadyAccount() && p.isKnownModel(model) && !p.isModelExcluded(model) && !p.isModelHidden(model) {
 		return pluginapi.ModelRouteResponse{
 			Handled:     true,
 			TargetKind:  pluginapi.ModelRouteTargetSelf,
@@ -417,7 +420,7 @@ func (p *Plugin) collectRawCatalogModels(accountID string) []aistudio.Model {
 				return models
 			}
 		}
-		if models, err := rt.Admin.CatalogModels(p.ctx); err == nil && len(models) > 0 {
+		if models, err := rt.Admin.CatalogModels(p.pluginCtx()); err == nil && len(models) > 0 {
 			return filterVisibleModels(models, allowAssistant, hidden)
 		}
 		if cached := filterVisibleModels(rt.CachedModels(), allowAssistant, hidden); len(cached) > 0 {
@@ -793,7 +796,7 @@ func (p *Plugin) isModelExcluded(modelID string) bool {
 	p.excludedMu.RUnlock()
 	rt, err := p.Runtime()
 	if err == nil && rt != nil {
-		accounts, aErr := rt.Admin.Accounts(p.ctx)
+		accounts, aErr := rt.Admin.Accounts(p.pluginCtx())
 		if aErr == nil && len(accounts) > 0 {
 			enabledCount := 0
 			excludedCount := 0

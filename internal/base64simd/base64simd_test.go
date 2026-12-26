@@ -231,3 +231,25 @@ func BenchmarkBase64Decode30MiB(b *testing.B) {
 		}
 	})
 }
+
+func TestShortDstPanicsSafely(t *testing.T) {
+	src := make([]byte, 128)
+	enc := EncodeToString(src)
+
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatalf("%s: expected panic on short dst", name)
+			}
+		}()
+		fn()
+	}
+
+	assertPanics("Encode short dst", func() {
+		Encode(make([]byte, 8), src)
+	})
+	assertPanics("Decode short dst", func() {
+		_, _ = Decode(make([]byte, 8), []byte(enc))
+	})
+}

@@ -79,12 +79,7 @@ func (p *Plugin) updateHostConfig(host pluginapi.HostConfigSummary) {
 	if len(host.OAuthModelAlias) > 0 {
 		p.setHostModelAliases(host.OAuthModelAlias)
 	}
-	authDir := strings.TrimSpace(host.AuthDir)
-	if strings.HasPrefix(authDir, "~/") {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			authDir = filepath.Join(home, authDir[2:])
-		}
-	}
+	authDir := expandTildePath(host.AuthDir)
 	if authDir != "" {
 		p.excludedMu.Lock()
 		p.hostAuthDir = authDir
@@ -145,6 +140,12 @@ func (p *Plugin) Config() PluginConfig {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.pluginCfg
+}
+
+func (p *Plugin) appConfigSnapshot() config.Config {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.appCfg
 }
 
 func (p *Plugin) pluginCtx() context.Context {
@@ -569,7 +570,7 @@ func (p *Plugin) handleQuiesce() (any, error) {
 	syncAuth := boolOrDefault(p.pluginCfg.SyncAuthFiles, true)
 	p.mu.RUnlock()
 	if rt != nil {
-		_, _ = rt.Admin.StopService(p.ctx)
+		_, _ = rt.Admin.StopService(p.pluginCtx())
 	}
 	if syncAuth && rt != nil {
 		p.setHostAuthFilesDisabled(rt, true)

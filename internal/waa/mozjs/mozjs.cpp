@@ -92,16 +92,24 @@ struct CapturedException {
   bool present = false;
 };
 
+// DispatchGate 托管异步派发锁与上下文存活状态，由 DelayedDispatchToEventLoop 的分离线程共享持有，
+// 防止上下文释放后延迟线程醒来解引用悬空 mz_context* 触发 UAF。
+struct DispatchGate {
+  std::mutex mu;
+  struct mz_context* mz = nullptr;
+};
+
 // mz_context 持有单个 JSContext 及其根表、微任务、异步派发队列与宿主状态
 // 线程与锁归属：
 // - interrupt 与 activeVMID 为原子字段，供跨线程中断与定向中断核对
-// - dispatchables 与 shuttingDown 由 dispatchMu 保护，供后台辅助线程入队与主线程排空
+// - dispatchables 与 shuttingDown 由 gate->mu 保护，供后台辅助线程入队与主线程排空
 // - 其余字段绑定创建它的锁定 OS 线程；slots 与 rejections 由 TraceRoots 参与 GC 追踪
 struct mz_context {
   JSContext* cx = nullptr;
   uintptr_t id = 0;
-  // slots 为 1 起始句柄对应的根表（handle = index + 1），freeSlots 保存已回收的 0 起始下标
+  // slots 为 1 起始句柄对应的根表（handle = index + 1），slotAlive 防止重复释放导致 freeSlots 重复入队
   std::deque<JS::Heap<JS::Value>> slots;
+  std::vector<uint8_t> slotAlive;
   std::vector<uint32_t> freeSlots;
   std::deque<Rejection> rejections;
   HostJobQueue* jobQueue = nullptr;
@@ -133,7 +141,7 @@ struct mz_context {
     js::UniquePtr<JS::Dispatchable> task;
     uint64_t vmID;
   };
-  std::mutex dispatchMu;
+  std::shared_ptr<DispatchGate> gate;
   std::deque<PendingDispatchable> dispatchables;
   std::unordered_map<JS::Dispatchable*, uint64_t> dispatchableOwner;
   std::atomic<bool> hasDispatchables{false};
@@ -250,18 +258,48 @@ static uint32_t Keep(mz_context* mz, const JS::Value& value) {
     uint32_t index = mz->freeSlots.back();
     mz->freeSlots.pop_back();
     mz->slots[index] = value;
+    mz->slotAlive[index] = 1;
     return index + 1;
   }
   mz->slots.emplace_back(value);
+  mz->slotAlive.push_back(1);
   return uint32_t(mz->slots.size());
 }
 
-// Slot 返回句柄对应的值，0 为 undefined
+// Slot 返回句柄对应的值，0、越界或已释放句柄均为 undefined
 static JS::Value Slot(mz_context* mz, uint32_t handle) {
-  if (handle == 0 || handle > mz->slots.size()) {
+  if (!mz || handle == 0 || handle > mz->slots.size() || !mz->slotAlive[handle - 1]) {
     return JS::UndefinedValue();
   }
   return mz->slots[handle - 1].get();
+}
+
+static void SetInvalidHandleException(mz_context* mz, const char* msg) {
+  if (!mz) {
+    return;
+  }
+  if (mz->exception.value) {
+    uint32_t old = mz->exception.value;
+    mz->exception.value = 0;
+    if (old > 0 && old <= mz->slots.size() && mz->slotAlive[old - 1]) {
+      mz->slots[old - 1] = JS::UndefinedValue();
+      mz->slotAlive[old - 1] = 0;
+      mz->freeSlots.push_back(old - 1);
+    }
+  }
+  mz->exception = CapturedException();
+  mz->exception.present = true;
+  mz->exception.message = msg;
+}
+
+// ObjectSlot 安全获取对象句柄，非对象或已释放时写入捕获异常并返回 nullptr
+static JSObject* ObjectSlot(mz_context* mz, uint32_t handle, const char* errMsg) {
+  JS::Value v = Slot(mz, handle);
+  if (!v.isObject()) {
+    SetInvalidHandleException(mz, errMsg);
+    return nullptr;
+  }
+  return &v.toObject();
 }
 
 // TraceRoots 追踪根表与拒绝记录中的值
@@ -918,7 +956,10 @@ static bool SetAtomArg(JSContext* cx, JS::MutableHandleValue slot, const std::st
 static JSObject* EmptyArgsArray(JSContext* cx) {
   auto* mz = static_cast<mz_context*>(JS_GetContextPrivate(cx));
   if (mz && mz->emptyArr != 0) {
-    return &Slot(mz, mz->emptyArr).toObject();
+    JS::Value v = Slot(mz, mz->emptyArr);
+    if (v.isObject()) {
+      return &v.toObject();
+    }
   }
   JS::RootedObject arr(cx, JS::NewArrayObject(cx, 0));
   if (!arr || !JS_FreezeObject(cx, arr)) {
@@ -2634,34 +2675,46 @@ static void DispatchHelperTask(JS::HelperThreadTask* task) { helperPool->push(ta
 // AsyncTaskStarted 在主线程发起后台异步任务时记录其所属 VM 编号，供完成回调前恢复对应 VM 宿主状态
 static void AsyncTaskStarted(void* closure, JS::Dispatchable* dispatchable) {
   auto* mz = static_cast<mz_context*>(closure);
-  std::lock_guard<std::mutex> lock(mz->dispatchMu);
+  std::lock_guard<std::mutex> lock(mz->gate->mu);
   mz->dispatchableOwner[dispatchable] = mz->activeVMID.load(std::memory_order_acquire);
 }
 
 // AsyncTaskFinished 在主线程任务完成或取消时移除归属记录
 static void AsyncTaskFinished(void* closure, JS::Dispatchable* dispatchable) {
   auto* mz = static_cast<mz_context*>(closure);
-  std::lock_guard<std::mutex> lock(mz->dispatchMu);
+  std::lock_guard<std::mutex> lock(mz->gate->mu);
   mz->dispatchableOwner.erase(dispatchable);
 }
 
-// DispatchToEventLoop 由后台辅助线程将异步任务连同所属 VM 编号入队，释放 dispatchMu 后再回调 Go 唤醒事件循环
+// DispatchToEventLoopLocked 须在持有 gate->mu 时调用；入队成功时返回 true 并写出待唤醒的 context id
+static bool DispatchToEventLoopLocked(mz_context* mz, js::UniquePtr<JS::Dispatchable>&& dispatchable, uintptr_t* outID) {
+  if (!mz || mz->shuttingDown) {
+    return false;
+  }
+  uint64_t owner = 0;
+  auto it = mz->dispatchableOwner.find(dispatchable.get());
+  if (it != mz->dispatchableOwner.end()) {
+    owner = it->second;
+  }
+  mz->dispatchables.push_back(mz_context::PendingDispatchable{std::move(dispatchable), owner});
+  mz->hasDispatchables.store(true, std::memory_order_release);
+  if (outID) {
+    *outID = mz->id;
+  }
+  return true;
+}
+
+// DispatchToEventLoop 由后台辅助线程将异步任务连同所属 VM 编号入队，释放锁后再回调 Go 唤醒事件循环
 static bool DispatchToEventLoop(void* closure, js::UniquePtr<JS::Dispatchable>&& dispatchable) {
   auto* mz = static_cast<mz_context*>(closure);
+  uintptr_t wakeID = 0;
   {
-    std::lock_guard<std::mutex> lock(mz->dispatchMu);
-    if (mz->shuttingDown) {
+    std::lock_guard<std::mutex> lock(mz->gate->mu);
+    if (!DispatchToEventLoopLocked(mz, std::move(dispatchable), &wakeID)) {
       return false;
     }
-    uint64_t owner = 0;
-    auto it = mz->dispatchableOwner.find(dispatchable.get());
-    if (it != mz->dispatchableOwner.end()) {
-      owner = it->second;
-    }
-    mz->dispatchables.push_back(mz_context::PendingDispatchable{std::move(dispatchable), owner});
-    mz->hasDispatchables.store(true, std::memory_order_release);
   }
-  mzGoWakeAsync(mz->id);
+  mzGoWakeAsync(wakeID);
   return true;
 }
 
@@ -2670,20 +2723,33 @@ static bool DelayedDispatchToEventLoop(void* closure, js::UniquePtr<JS::Dispatch
     return DispatchToEventLoop(closure, std::move(dispatchable));
   }
   auto* mz = static_cast<mz_context*>(closure);
+  std::shared_ptr<DispatchGate> gate;
   {
-    std::lock_guard<std::mutex> lock(mz->dispatchMu);
+    std::lock_guard<std::mutex> lock(mz->gate->mu);
     if (mz->shuttingDown) {
       return false;
     }
+    gate = mz->gate;
   }
-  // 极少使用的延迟异步任务（如 Atomics.waitAsync）延迟后转交事件循环线程执行
+  // 极少使用的延迟异步任务（如 Atomics.waitAsync）捕获 shared_ptr<DispatchGate> 而非裸指针，
+  // 防止上下文先销毁后线程醒来触发 Use-After-Free。
   JS::Dispatchable* raw = dispatchable.release();
-  std::thread([mz, raw, delayMs]() {
+  std::thread([gate = std::move(gate), raw, delayMs]() {
     std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
     js::UniquePtr<JS::Dispatchable> task(raw);
-    if (!DispatchToEventLoop(mz, std::move(task))) {
-      JS::Dispatchable::ReleaseFailedTask(std::move(task));
+    uintptr_t wakeID = 0;
+    bool dispatched = false;
+    {
+      std::lock_guard<std::mutex> lock(gate->mu);
+      if (gate->mz) {
+        dispatched = DispatchToEventLoopLocked(gate->mz, std::move(task), &wakeID);
+      }
     }
+    if (!dispatched) {
+      JS::Dispatchable::ReleaseFailedTask(std::move(task));
+      return;
+    }
+    mzGoWakeAsync(wakeID);
   }).detach();
   return true;
 }
@@ -2693,7 +2759,7 @@ static void DrainDispatchables(mz_context* mz, JS::Dispatchable::MaybeShuttingDo
   for (;;) {
     std::deque<mz_context::PendingDispatchable> batch;
     {
-      std::lock_guard<std::mutex> lock(mz->dispatchMu);
+      std::lock_guard<std::mutex> lock(mz->gate->mu);
       if (mz->dispatchables.empty()) {
         mz->hasDispatchables.store(false, std::memory_order_release);
         break;
@@ -2713,7 +2779,7 @@ extern "C" bool mz_peek_dispatchable(mz_context* mz, uint64_t* out_vm_id) {
   if (!mz || !mz->cx || !mz->hasDispatchables.load(std::memory_order_acquire)) {
     return false;
   }
-  std::lock_guard<std::mutex> lock(mz->dispatchMu);
+  std::lock_guard<std::mutex> lock(mz->gate->mu);
   if (mz->dispatchables.empty()) {
     mz->hasDispatchables.store(false, std::memory_order_release);
     return false;
@@ -2730,7 +2796,7 @@ extern "C" bool mz_run_next_dispatchable(mz_context* mz, bool shutting_down) {
   }
   js::UniquePtr<JS::Dispatchable> task;
   {
-    std::lock_guard<std::mutex> lock(mz->dispatchMu);
+    std::lock_guard<std::mutex> lock(mz->gate->mu);
     if (mz->dispatchables.empty()) {
       mz->hasDispatchables.store(false, std::memory_order_release);
       return false;
@@ -2759,6 +2825,7 @@ extern "C" const char* mz_init(void) {
   JS::SetProcessBuildIdOp(StencilBuildId);
   const char* err = JS_InitWithFailureDiagnostic();
   if (!err) {
+    mz_clock_init();
     helperPool = new HelperPool();
     helperPool->start(kHelperThreadCount);
     JS::SetHelperThreadTaskCallback(DispatchHelperTask, kHelperThreadCount, 512 * 1024);
@@ -2783,6 +2850,8 @@ extern "C" mz_context* mz_context_new(uintptr_t id, uint32_t heap_bytes, size_t 
   auto* mz = new mz_context();
   mz->cx = cx;
   mz->id = id;
+  mz->gate = std::make_shared<DispatchGate>();
+  mz->gate->mz = mz;
   JS_SetContextPrivate(cx, mz);
   if (stack_quota) {
     JS_SetNativeStackQuota(cx, JS::NativeStackSize(stack_quota));
@@ -2827,13 +2896,14 @@ extern "C" void mz_context_free(mz_context* mz) {
     return;
   }
   {
-    std::lock_guard<std::mutex> lock(mz->dispatchMu);
+    std::lock_guard<std::mutex> lock(mz->gate->mu);
     mz->shuttingDown = true;
+    mz->gate->mz = nullptr;
   }
   DrainDispatchables(mz, JS::Dispatchable::ShuttingDown);
   JS::ShutdownAsyncTasks(mz->cx);
   {
-    std::lock_guard<std::mutex> lock(mz->dispatchMu);
+    std::lock_guard<std::mutex> lock(mz->gate->mu);
     mz->dispatchableOwner.clear();
   }
   for (auto& slot : mz->slots) {
@@ -2844,6 +2914,8 @@ extern "C" void mz_context_free(mz_context* mz) {
   }
   JS_RemoveExtraGCRootsTracer(mz->cx, TraceRoots, mz);
   mz->slots.clear();
+  mz->slotAlive.clear();
+  mz->freeSlots.clear();
   mz->rejections.clear();
   JS_DestroyContext(mz->cx);
   delete mz->jobQueue;
@@ -2866,7 +2938,11 @@ extern "C" uint32_t mz_global_new(mz_context* mz, uint32_t same, const char* tim
   // 按非跨源隔离页面隐藏 SharedArrayBuffer 构造器，并开启 PreserveJitCode 以在常规 GC 中保留 JIT 代码
   options.creationOptions().setSharedMemoryAndAtomicsEnabled(true).setDefineSharedArrayBufferConstructor(false).setPreserveJitCode(true);
   if (same) {
-    options.creationOptions().setExistingCompartment(&Slot(mz, same).toObject());
+    JSObject* sameObj = ObjectSlot(mz, same, "compartment global handle is not an object");
+    if (!sameObj) {
+      return 0;
+    }
+    options.creationOptions().setExistingCompartment(sameObj);
   } else {
     options.creationOptions().setNewCompartmentAndZone();
   }
@@ -2931,11 +3007,16 @@ extern "C" void mz_clear_rejections(mz_context* mz) {
 }
 
 extern "C" void mz_release(mz_context* mz, uint32_t handle) {
-  if (handle == 0 || handle > mz->slots.size()) {
+  if (!mz || handle == 0 || handle > mz->slots.size()) {
     return;
   }
-  mz->slots[handle - 1] = JS::UndefinedValue();
-  mz->freeSlots.push_back(handle - 1);
+  uint32_t idx = handle - 1;
+  if (!mz->slotAlive[idx]) {
+    return;
+  }
+  mz->slotAlive[idx] = 0;
+  mz->slots[idx] = JS::UndefinedValue();
+  mz->freeSlots.push_back(idx);
 }
 
 extern "C" void mz_free(void* pointer) { free(pointer); }
@@ -2945,7 +3026,11 @@ extern "C" void mz_clear_kept_objects(mz_context* mz) { JS::ClearKeptObjects(mz-
 extern "C" bool mz_evaluate(mz_context* mz, uint32_t global, const char* source, size_t len, const char* filename,
                             uint32_t line, mz_value* out) {
   JSContext* cx = mz->cx;
-  JS::RootedObject target(cx, &Slot(mz, global).toObject());
+  JSObject* rawTarget = ObjectSlot(mz, global, "evaluate global handle is not an object");
+  if (!rawTarget) {
+    return false;
+  }
+  JS::RootedObject target(cx, rawTarget);
   JSAutoRealm ar(cx, target);
   JS::CompileOptions options(cx);
   options.setFileAndLine(filename, line).setIsRunOnce(true);
@@ -3041,7 +3126,11 @@ extern "C" bool mz_call_function(mz_context* mz, uint32_t fn, uint32_t thisv, co
 
 extern "C" bool mz_get_property(mz_context* mz, uint32_t object, const char* name, mz_value* out) {
   JSContext* cx = mz->cx;
-  JS::RootedObject target(cx, &Slot(mz, object).toObject());
+  JSObject* rawTarget = ObjectSlot(mz, object, "get_property target handle is not an object");
+  if (!rawTarget) {
+    return false;
+  }
+  JS::RootedObject target(cx, rawTarget);
   JSAutoRealm ar(cx, target);
   JS::RootedValue value(cx);
   if (!JS_GetProperty(cx, target, name, &value) || !FromJS(mz, cx, value, out)) {
@@ -3053,7 +3142,11 @@ extern "C" bool mz_get_property(mz_context* mz, uint32_t object, const char* nam
 
 extern "C" bool mz_set_property(mz_context* mz, uint32_t object, const char* name, const mz_value* value) {
   JSContext* cx = mz->cx;
-  JS::RootedObject target(cx, &Slot(mz, object).toObject());
+  JSObject* rawTarget = ObjectSlot(mz, object, "set_property target handle is not an object");
+  if (!rawTarget) {
+    return false;
+  }
+  JS::RootedObject target(cx, rawTarget);
   JSAutoRealm ar(cx, target);
   JS::RootedValue item(cx);
   if (!ToJS(mz, cx, *value, &item) || !JS_SetProperty(cx, target, name, item)) {
@@ -3065,7 +3158,11 @@ extern "C" bool mz_set_property(mz_context* mz, uint32_t object, const char* nam
 
 extern "C" uint32_t mz_new_object(mz_context* mz, uint32_t global) {
   JSContext* cx = mz->cx;
-  JS::RootedObject target(cx, &Slot(mz, global).toObject());
+  JSObject* rawTarget = ObjectSlot(mz, global, "new_object global handle is not an object");
+  if (!rawTarget) {
+    return 0;
+  }
+  JS::RootedObject target(cx, rawTarget);
   JSAutoRealm ar(cx, target);
   JSObject* object = JS_NewPlainObject(cx);
   if (!object) {
@@ -3077,7 +3174,11 @@ extern "C" uint32_t mz_new_object(mz_context* mz, uint32_t global) {
 
 extern "C" bool mz_parse_json(mz_context* mz, uint32_t global, const char* json, size_t len, mz_value* out) {
   JSContext* cx = mz->cx;
-  JS::RootedObject target(cx, &Slot(mz, global).toObject());
+  JSObject* rawTarget = ObjectSlot(mz, global, "parse_json global handle is not an object");
+  if (!rawTarget) {
+    return false;
+  }
+  JS::RootedObject target(cx, rawTarget);
   JSAutoRealm ar(cx, target);
   JS::RootedString text(cx, JS_NewStringCopyUTF8N(cx, JS::UTF8Chars(json, len)));
   JS::RootedValue value(cx);
@@ -3100,7 +3201,11 @@ static bool GoTrampoline(JSContext* cx, unsigned argc, JS::Value* vp) {
 
 extern "C" uint32_t mz_new_function(mz_context* mz, uint32_t global, const char* name, uint32_t nargs, int32_t native) {
   JSContext* cx = mz->cx;
-  JS::RootedObject target(cx, &Slot(mz, global).toObject());
+  JSObject* rawTarget = ObjectSlot(mz, global, "new_function global handle is not an object");
+  if (!rawTarget) {
+    return 0;
+  }
+  JS::RootedObject target(cx, rawTarget);
   JSAutoRealm ar(cx, target);
   JSFunction* fn = js::NewFunctionWithReserved(cx, GoTrampoline, nargs, 0, name);
   if (!fn) {
@@ -3238,6 +3343,10 @@ extern "C" bool mz_flush_rejections(mz_context* mz, uint32_t fn) {
   }
   mz->rejections.clear();
   JS::RootedValue callee(cx, Slot(mz, fn));
+  if (!callee.isObject()) {
+    SetInvalidHandleException(mz, "flush_rejections callback handle is not an object");
+    return false;
+  }
   JS::RootedObject calleeObject(cx, &callee.toObject());
   JSAutoRealm ar(cx, calleeObject);
   JS::RootedValueArray<3> args(cx);
@@ -3717,7 +3826,11 @@ static bool HostPromiseResult(JSContext* cx, unsigned argc, JS::Value* vp) {
 
 extern "C" bool mz_install_host_natives(mz_context* mz, uint32_t target) {
   JSContext* cx = mz->cx;
-  JS::RootedObject object(cx, &Slot(mz, target).toObject());
+  JSObject* rawTarget = ObjectSlot(mz, target, "install_host_natives target handle is not an object");
+  if (!rawTarget) {
+    return false;
+  }
+  JS::RootedObject object(cx, rawTarget);
   JSAutoRealm ar(cx, object);
   if (!JS_DefineFunction(cx, object, "now", HostNow, 0, 0) || !JS_DefineFunction(cx, object, "taskStarted", HostTaskStarted, 0, 0) ||
       !JS_DefineFunction(cx, object, "kindOf", HostKindOf, 1, 0) ||
@@ -3751,7 +3864,11 @@ extern "C" bool mz_install_host_natives(mz_context* mz, uint32_t target) {
 
 extern "C" bool mz_install_window_natives(mz_context* mz, uint32_t global) {
   JSContext* cx = mz->cx;
-  JS::RootedObject object(cx, &Slot(mz, global).toObject());
+  JSObject* rawTarget = ObjectSlot(mz, global, "install_window_natives global handle is not an object");
+  if (!rawTarget) {
+    return false;
+  }
+  JS::RootedObject object(cx, rawTarget);
   JSAutoRealm ar(cx, object);
   unsigned attrs = JSPROP_ENUMERATE;
   if (!JS_DefineFunction(cx, object, "queueMicrotask", QueueMicrotask, 1, attrs) ||

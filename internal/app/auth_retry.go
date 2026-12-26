@@ -814,23 +814,30 @@ func (refresher *authRuntimeRefresher) renewUnboundWorker(
 	rotateCtx, cancel := context.WithTimeout(ctx, backgroundRenewTimeout)
 	result, err := rotate(rotateCtx)
 	cancel()
-	if err != nil {
-		refresher.recordUnboundFailure(accountID, authGen, workerGen, err, time.Now())
-		return err
-	}
 	mergeAt := time.Now()
 	for _, batch := range result.Batches {
 		if len(batch.Headers) == 0 {
 			continue
 		}
-		applied, err := refresher.pool.MergeSetCookieHeadersForGeneration(accountID, authGen, batch.Headers, batch.RequestURL, mergeAt)
-		if err != nil {
-			refresher.recordUnboundFailure(accountID, authGen, workerGen, err, time.Now())
-			return fmt.Errorf("保存账户 %s 轮换 Cookie: %w", accountID, err)
+		applied, mergeErr := refresher.pool.MergeSetCookieHeadersForGeneration(accountID, authGen, batch.Headers, batch.RequestURL, mergeAt)
+		if mergeErr != nil {
+			if err == nil {
+				refresher.recordUnboundFailure(accountID, authGen, workerGen, mergeErr, time.Now())
+				return fmt.Errorf("保存账户 %s 轮换 Cookie: %w", accountID, mergeErr)
+			}
+			break
 		}
 		if !applied {
+			if err != nil {
+				refresher.recordUnboundFailure(accountID, authGen, workerGen, err, time.Now())
+				return err
+			}
 			return nil
 		}
+	}
+	if err != nil {
+		refresher.recordUnboundFailure(accountID, authGen, workerGen, err, time.Now())
+		return err
 	}
 	wait := max(result.Interval, unboundMinRotateInterval)
 	refresher.recordUnboundSuccess(accountID, authGen, workerGen, time.Now().Add(wait))

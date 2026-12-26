@@ -331,4 +331,21 @@ func TestHomeRuntimeAndSymlinkDetection(t *testing.T) {
 			t.Fatalf("unexpected symlink validation result: exe=%s build=%+v", resolvedExe, build)
 		}
 	}
+
+	// Explicit camoufox_path pointing to stock Firefox must be rejected
+	stockFF := createFakeCamoufoxInstall(t, filepath.Join(tmp, "stock-firefox"), hostOS, "135.0", struct {
+		name          string
+		bidiStealth   bool
+		withWinFonts  bool
+		nonExecutable bool
+		customExeName string
+	}{name: "Firefox", customExeName: "firefox"})
+	if _, _, err := ValidateExecutablePath(stockFF); err == nil {
+		t.Fatalf("expected stock Firefox at explicit camoufox_path to be rejected")
+	}
+
+	// Numeric version comparison: 159.0-beta.44 must sort ahead of 159.0-beta.9
+	if compareReleaseVersionsDesc("159.0-beta.44", "159.0-beta.9") >= 0 {
+		t.Fatalf("expected 159.0-beta.44 to sort ahead of 159.0-beta.9")
+	}
 }

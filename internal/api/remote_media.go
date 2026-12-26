@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"path"
 	"strings"
 
@@ -38,26 +36,38 @@ func newRemoteMediaClient() *http.Client {
 	return client
 }
 
-// remoteMediaProxy 判断连接地址是否为进程环境变量中 http 或 https 请求的代理
-func remoteMediaProxy(address string) bool {
-	for _, scheme := range []string{"http", "https"} {
-		proxy, _ := http.ProxyFromEnvironment(&http.Request{URL: &url.URL{Scheme: scheme, Host: "remote-media.invalid"}})
-		if proxy != nil && net.JoinHostPort(proxy.Hostname(), cmp.Or(proxy.Port(), proxyDefaultPorts[proxy.Scheme])) == address {
-			return true
-		}
-	}
-	return false
-}
-
-var proxyDefaultPorts = map[string]string{"http": "80", "https": "443", "socks5": "1080", "socks5h": "1080"}
 
 // remoteMediaConcurrency 是一次请求同时下载的外部媒体 URL 数上限
 const remoteMediaConcurrency = 4
 
+func (s *server) remoteMediaClientForRequest() (*http.Client, func(), error) {
+	if s != nil && s.config.EgressProxy != nil {
+		if proxyRaw := strings.TrimSpace(s.config.EgressProxy()); proxyRaw != "" {
+			v := remoteMediaValidator
+			v.egressProxy = func() string { return proxyRaw }
+			v.envProxy = false
+			tr, err := v.newTransport()
+			if err != nil {
+				return nil, nil, err
+			}
+			return v.newHTTPClientWithTransport(0, tr, nil), tr.CloseIdleConnections, nil
+		}
+	}
+	return remoteMediaClient, func() {}, nil
+}
+
 // inlineRemoteMedia 将内容中的 http(s) 文件引用并发下载并替换为内联媒体
 // 同一 URL 去重只下载一次，不同 URL 并发上限为 remoteMediaConcurrency，任一失败即取消其余下载
 // Gemini Files API 的文件 URI 保持原样不下载
+func (s *server) inlineRemoteMedia(ctx context.Context, contents []aistudio.Content) error {
+	return inlineRemoteMediaWithClient(ctx, contents, s)
+}
+
 func inlineRemoteMedia(ctx context.Context, contents []aistudio.Content) error {
+	return inlineRemoteMediaWithClient(ctx, contents, nil)
+}
+
+func inlineRemoteMediaWithClient(ctx context.Context, contents []aistudio.Content, s *server) error {
 	var parts []*aistudio.Part
 	// first 是每个 URL 第一次出现的片段，下载时取它声明的 MIME
 	var first []*aistudio.Part
@@ -81,15 +91,20 @@ func inlineRemoteMedia(ctx context.Context, contents []aistudio.Content) error {
 	if len(first) == 0 {
 		return nil
 	}
+	client, cleanup, err := s.remoteMediaClientForRequest()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
 	blobs := make([]*aistudio.Blob, len(first))
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(remoteMediaConcurrency)
 	for i, part := range first {
-		url, declared := part.File.ID, part.File.MIME
+		rawURL, declared := part.File.ID, part.File.MIME
 		group.Go(func() error {
 			var err error
-			if blobs[i], err = downloadRemoteMedia(groupCtx, url, declared); err != nil {
-				return fmt.Errorf("Error while downloading %s: %w", url, err)
+			if blobs[i], err = downloadRemoteMediaWithClient(groupCtx, client, rawURL, declared); err != nil {
+				return fmt.Errorf("Error while downloading %s: %w", rawURL, err)
 			}
 			return nil
 		})
@@ -124,7 +139,11 @@ func checkRemoteMediaAddress(address netip.Addr) error {
 // downloadRemoteMedia 下载外部媒体并规范化图片负载，单文件大小上限为 openAIFileMaxBytes
 // MIME 优先取非八位字节流的响应 Content-Type，其次按声明值、URL 文件名与内容嗅探判定
 func downloadRemoteMedia(ctx context.Context, rawURL string, declared string) (*aistudio.Blob, error) {
-	if _, _, err := remoteMediaValidator.validateURL(ctx, rawURL); err != nil {
+	return downloadRemoteMediaWithClient(ctx, remoteMediaClient, rawURL, declared)
+}
+
+func downloadRemoteMediaWithClient(ctx context.Context, client *http.Client, rawURL string, declared string) (*aistudio.Blob, error) {
+	if _, err := remoteMediaValidator.validateURLPolicy(rawURL); err != nil {
 		return nil, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -132,7 +151,7 @@ func downloadRemoteMedia(ctx context.Context, rawURL string, declared string) (*
 		return nil, err
 	}
 	request.Header.Set("User-Agent", remoteMediaUserAgent)
-	response, err := remoteMediaClient.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
 	}

@@ -53,6 +53,8 @@ type Config struct {
 	States StateStore
 	// VoicesDir 是 Voice Design 自定义声音的保存目录
 	VoicesDir string
+	// Lifecycle 是宿主或插件生命周期上下文，取消时中止异步后台任务（如 Webhook 重试协程）
+	Lifecycle context.Context
 }
 
 // ResponseModes 是生成请求的响应方式设置

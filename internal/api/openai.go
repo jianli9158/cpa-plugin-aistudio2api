@@ -250,7 +250,7 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIRequestError(w, err)
 		return
 	}
-	if err := inlineRemoteMedia(r.Context(), generateRequest.Contents); err != nil {
+	if err := s.inlineRemoteMedia(r.Context(), generateRequest.Contents); err != nil {
 		if shouldWriteRequestError(r, err) {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		}

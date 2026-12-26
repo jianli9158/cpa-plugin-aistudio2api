@@ -1692,8 +1692,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.3.4" {
-		t.Fatalf("expected plugin version 1.3.4, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.3.5" {
+		t.Fatalf("expected plugin version 1.3.5, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -1964,5 +1964,92 @@ func TestCamoufoxLoginBrowserDetectionStatusAndHotReload(t *testing.T) {
 	}
 	if verifyRaw.(pluginapi.ManagementResponse).StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 when account_id missing on verify, got %d", verifyRaw.(pluginapi.ManagementResponse).StatusCode)
+	}
+}
+
+func TestAuditFixesUnprefixedRouteZeroAccountAndNoteProxyPreservation(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	p := cpa.NewPlugin(nil)
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, []byte(`{}`))
+	}()
+	cfgYAML := []byte("data_dir: \"" + filepath.ToSlash(dataDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\nhide_models: \"gemini-3.1-pro-preview\"\n")
+	regReq, _ := json.Marshal(map[string]any{"config_yaml": cfgYAML, "schema_version": pluginabi.SchemaVersion})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+
+	// 1. With 0 accounts, unprefixed route must NOT hijack host requests.
+	unprefixedReq, _ := json.Marshal(pluginapi.ModelRouteRequest{RequestedModel: "gemini-2.5-flash"})
+	unprefixedRes, err := p.HandleMethod(pluginabi.MethodModelRoute, unprefixedReq)
+	if err != nil {
+		t.Fatalf("model.route unprefixed failed: %v", err)
+	}
+	if unprefixedRes.(pluginapi.ModelRouteResponse).Handled {
+		t.Fatalf("expected Handled=false for unprefixed model when 0 accounts exist")
+	}
+
+	// 2. Prefixed route must respect hide_models.
+	hiddenPrefixedReq, _ := json.Marshal(pluginapi.ModelRouteRequest{RequestedModel: "aistudio/gemini-3.1-pro-preview"})
+	hiddenPrefixedRes, err := p.HandleMethod(pluginabi.MethodModelRoute, hiddenPrefixedReq)
+	if err != nil {
+		t.Fatalf("model.route hidden prefixed failed: %v", err)
+	}
+	if hiddenPrefixedRes.(pluginapi.ModelRouteResponse).Handled {
+		t.Fatalf("expected Handled=false for hidden prefixed model")
+	}
+
+	// 3. Account Note and proxy password must survive management update when changing port on redacted proxy.
+	accDir := filepath.Join(dataDir, "accounts", "noteuser@gmail.com")
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(accDir, "account.json"), []byte(`{"label":"noteuser@gmail.com","note":"VIP primary","enabled":true,"proxy":"http://alice:top-secret@127.0.0.1:7890","locale":"en-US","timezone":"America/Los_Angeles"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(accDir, "storage-state.json"), []byte(`{"cookies":[{"name":"SAPISID","value":"sapisid-val","domain":".google.com","path":"/","secure":true,"sameSite":"None","expires":-1},{"name":"__Secure-1PSID","value":"1psid-val","domain":".google.com","path":"/","secure":true,"sameSite":"None","expires":-1},{"name":"__Secure-3PSID","value":"3psid-val","domain":".google.com","path":"/","secure":true,"sameSite":"None","expires":-1},{"name":"SID","value":"sid-val","domain":".google.com","path":"/","sameSite":"Lax","expires":-1}],"origins":[]}`), 0o600)
+
+	p2 := cpa.NewPlugin(nil)
+	defer func() {
+		_, _ = p2.HandleMethod(pluginabi.MethodPluginShutdown, []byte(`{}`))
+	}()
+	if _, err := p2.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("p2 register failed: %v", err)
+	}
+	updReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/aistudio2api/accounts/update",
+		Body:   []byte(`{"account_id":"noteuser@gmail.com","enabled":true,"proxy":"http://alice:xxxxx@127.0.0.1:7891"}`),
+	})
+	updRaw, err := p2.HandleMethod(pluginabi.MethodManagementHandle, updReq)
+	if err != nil {
+		t.Fatalf("accounts/update failed: %v", err)
+	}
+	if updRaw.(pluginapi.ManagementResponse).StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from accounts/update, got %d body=%s", updRaw.(pluginapi.ManagementResponse).StatusCode, string(updRaw.(pluginapi.ManagementResponse).Body))
+	}
+	savedCfgBytes, err := os.ReadFile(filepath.Join(accDir, "account.json"))
+	if err != nil {
+		t.Fatalf("read account.json: %v", err)
+	}
+	savedText := string(savedCfgBytes)
+	if !strings.Contains(savedText, `"VIP primary"`) {
+		t.Fatalf("expected account note preserved in account.json, got %s", savedText)
+	}
+	if !strings.Contains(savedText, `http://alice:top-secret@127.0.0.1:7891`) {
+		t.Fatalf("expected real proxy password preserved on port change, got %s", savedText)
+	}
+
+	// 4. Quota fetch with unknown account_id must NOT spoof statuses[0].
+	qFetchRaw, err := p2.HandleMethod(pluginabi.MethodQuotaFetch, []byte(`{"provider":"aistudio2api","attributes":{"account_id":"nonexistent@gmail.com"}}`))
+	if err != nil {
+		t.Fatalf("quota.fetch failed: %v", err)
+	}
+	qResp := qFetchRaw.(pluginapi.QuotaFetchResponse)
+	if len(qResp.Groups) == 0 || len(qResp.Groups[0].Buckets) == 0 {
+		t.Fatalf("unexpected empty quota.fetch groups: %+v", qResp)
+	}
+	bucket := qResp.Groups[0].Buckets[0]
+	if bucket.RemainingFraction != 0 || !strings.Contains(bucket.Description, "nonexistent@gmail.com") {
+		t.Fatalf("expected remaining=0 and unmatched account description, got %+v", bucket)
 	}
 }

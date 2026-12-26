@@ -62,39 +62,42 @@ func (s *server) storeBackgroundEnd(ctx context.Context, id string, created int6
 	}
 }
 
-// respondBackground 保存并返回 queued 状态的响应对象，随后在本请求内完成生成，开始后保存为 in_progress，结束后保存最终对象
+// respondBackground 保存并立即返回 queued 状态的响应对象，生成过程移入后台 goroutine 异步完成，
+// 既兼容直连 HTTP，又避免在 CPA 插件缓冲型 httptest.ResponseRecorder 模式下阻塞 ServeHTTP。
 func (s *server) respondBackground(w http.ResponseWriter, r *http.Request, request responsesRequest, prepared responsesPreparation, id string) {
 	ctx, finish := s.startBackground(r, id)
-	defer finish()
 	created := time.Now().Unix()
 	queued := responseShell(id, created, "queued", request)
 	s.storeResponse(id, request, prepared, generationResult{}, queued)
 	body, _ := json.Marshal(queued)
 	writeClosingJSON(w, body)
 
-	compaction, err := s.compactOverThreshold(ctx, &request, &prepared, id)
-	request.Input, request.split = nil, splitInput{}
-	var events <-chan aistudio.Event
-	if err == nil {
-		generate := prepared.generate
-		generate.Unary = true
-		generate.Background = true
-		events, err = s.generate(ctx, generate)
-	}
-	var result generationResult
-	if err == nil {
-		s.storeResponse(id, request, prepared, generationResult{}, responseShell(id, created, "in_progress", request))
-		result, err = consumeEvents(ctx, events)
-	}
-	var response map[string]any
-	if err == nil {
-		response, err = buildResponsesObjectWithContext(ctx, id, created, request, result, outputPrefix(compaction, prepared))
-	}
-	if err == nil && ctx.Err() == nil {
-		s.storeResponse(id, request, prepared, result, response)
-		return
-	}
-	s.storeBackgroundEnd(ctx, id, created, request, prepared, err)
+	go func() {
+		defer finish()
+		compaction, err := s.compactOverThreshold(ctx, &request, &prepared, id)
+		request.Input, request.split = nil, splitInput{}
+		var events <-chan aistudio.Event
+		if err == nil {
+			generate := prepared.generate
+			generate.Unary = true
+			generate.Background = true
+			events, err = s.generate(ctx, generate)
+		}
+		var result generationResult
+		if err == nil {
+			s.storeResponse(id, request, prepared, generationResult{}, responseShell(id, created, "in_progress", request))
+			result, err = consumeEvents(ctx, events)
+		}
+		var response map[string]any
+		if err == nil {
+			response, err = buildResponsesObjectWithContext(ctx, id, created, request, result, outputPrefix(compaction, prepared))
+		}
+		if err == nil && ctx.Err() == nil {
+			s.storeResponse(id, request, prepared, result, response)
+			return
+		}
+		s.storeBackgroundEnd(ctx, id, created, request, prepared, err)
+	}()
 }
 
 // streamBackground 以后台模式发送流式响应，事件写入 streamLog 供跟随与续传，客户端断开后生成继续
