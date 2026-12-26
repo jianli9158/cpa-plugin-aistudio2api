@@ -13,7 +13,7 @@ import (
 
 const (
 	PluginID      = "aistudio2api"
-	PluginVersion = "1.3.3"
+	PluginVersion = "1.3.4"
 	ProviderID    = "aistudio2api"
 )
 
@@ -320,9 +320,13 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 	if camoufoxPath == "" {
 		camoufoxPath = strings.TrimSpace(os.Getenv("AISTUDIO2API_CAMOUFOX_PATH"))
 	}
-	if strings.HasPrefix(camoufoxPath, "~/") {
+	if camoufoxPath == "~" || strings.HasPrefix(camoufoxPath, "~/") || strings.HasPrefix(camoufoxPath, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			camoufoxPath = filepath.Join(home, camoufoxPath[2:])
+			if camoufoxPath == "~" {
+				camoufoxPath = home
+			} else {
+				camoufoxPath = filepath.Join(home, camoufoxPath[2:])
+			}
 		}
 	}
 	pcfg.CamoufoxPath = camoufoxPath

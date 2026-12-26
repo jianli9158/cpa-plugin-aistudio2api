@@ -102,15 +102,26 @@ func ValidateExecutablePath(raw string) (string, BuildInfo, error) {
 	return validateExecutablePathForOS(raw, runtime.GOOS, true)
 }
 
-func validateExecutablePathForOS(raw string, hostOS string, allowAnyName bool) (string, BuildInfo, error) {
+func expandHomePath(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", BuildInfo{}, errors.New("Camoufox 路径为空")
+		return ""
 	}
-	if strings.HasPrefix(trimmed, "~/") {
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			trimmed = filepath.Join(home, trimmed[2:])
+			if trimmed == "~" {
+				return home
+			}
+			return filepath.Join(home, trimmed[2:])
 		}
+	}
+	return trimmed
+}
+
+func validateExecutablePathForOS(raw string, hostOS string, allowAnyName bool) (string, BuildInfo, error) {
+	trimmed := expandHomePath(raw)
+	if trimmed == "" {
+		return "", BuildInfo{}, errors.New("Camoufox 路径为空")
 	}
 	absolute, err := filepath.Abs(trimmed)
 	if err != nil {
@@ -130,6 +141,10 @@ func validateExecutablePathForOS(raw string, hostOS string, allowAnyName bool) (
 			return "", BuildInfo{}, resolveErr
 		}
 		executable = resolved
+	}
+	// 解析真实路径以解决 symlink 问题
+	if realPath, err := filepath.EvalSymlinks(executable); err == nil {
+		executable = realPath
 	}
 	build, err := inspectBuild(executable, hostOS, allowAnyName)
 	if err != nil {
@@ -198,23 +213,38 @@ func inspectBuild(executable string, hostOS string, allowAnyName bool) (BuildInf
 	if hostOS != "windows" && info.Mode()&0o111 == 0 {
 		return BuildInfo{}, fmt.Errorf("Camoufox 文件缺少可执行权限: %s", absolute)
 	}
-	if !allowAnyName && !IsCamoufoxExecutableName(filepath.Base(absolute)) {
+	// 解析软链目标以读取真实目录中的 application.ini / camoufox.cfg / omni.ja / fonts
+	target := absolute
+	if resolved, evalErr := filepath.EvalSymlinks(absolute); evalErr == nil && resolved != "" {
+		target = resolved
+	}
+	nameOK := IsCamoufoxExecutableName(filepath.Base(absolute)) || IsCamoufoxExecutableName(filepath.Base(target))
+	appName, vendor, version, buildID, iniErr := readApplicationINI(target)
+	markers := hasCamoufoxMarkers(target)
+	metaCamoufox := strings.EqualFold(appName, "camoufox") || strings.EqualFold(vendor, "camoufox") || markers
+
+	if !allowAnyName && !nameOK && !metaCamoufox {
 		return BuildInfo{}, fmt.Errorf("不是 Camoufox 可执行文件: %s", filepath.Base(absolute))
 	}
-	appName, version, buildID, err := readApplicationINI(absolute)
-	if err != nil {
-		return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%w）", err)
+	// 非 Camoufox 的普通 Firefox（如 Playwright firefox-*）：无 camoufox 名称且无 camoufox.cfg/properties.json/Vendor=Camoufox
+	if !allowAnyName && !metaCamoufox {
+		if iniErr != nil || (appName != "" && !strings.EqualFold(appName, "camoufox")) {
+			return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%s）", appName)
+		}
 	}
-	if !allowAnyName && !IsCamoufoxExecutableName(filepath.Base(absolute)) && !strings.EqualFold(appName, "camoufox") {
-		return BuildInfo{}, fmt.Errorf("application.ini 非 Camoufox (%s)", appName)
+	if iniErr != nil && !markers && !nameOK {
+		return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%w）", iniErr)
+	}
+	if iniErr != nil && !markers && allowAnyName {
+		return BuildInfo{}, fmt.Errorf("不是有效的 Camoufox（%w）", iniErr)
 	}
 	bare := NormalizeReleaseVersion(version)
 	major, _ := ParseFirefoxMajor(bare)
-	bidiStealth, _ := hasBiDiStealthInOmni(omniJarPath(absolute, hostOS))
-	hasWinFonts := hasWindowsFontsForExecutable(absolute, hostOS)
+	bidiStealth, _ := hasBiDiStealthInOmni(omniJarPath(target, hostOS))
+	hasWinFonts := hasWindowsFontsForExecutable(target, hostOS)
 
 	build := BuildInfo{
-		Path:            absolute,
+		Path:            target,
 		Version:         bare,
 		BuildID:         buildID,
 		FirefoxMajor:    major,
@@ -238,18 +268,34 @@ func buildCompatibilityWarning(version string, major int, hasWinFonts bool, host
 	return strings.Join(parts, "；")
 }
 
-func readApplicationINI(executable string) (appName string, version string, buildID string, err error) {
-	directory := filepath.Dir(executable)
-	for _, candidate := range []string{
-		filepath.Join(directory, "application.ini"),
-		filepath.Join(filepath.Dir(directory), "Resources", "application.ini"),
-	} {
-		data, readErr := os.ReadFile(candidate)
+func camoufoxResourceDirs(executable string) []string {
+	dir := filepath.Dir(executable)
+	return []string{
+		dir,
+		filepath.Join(filepath.Dir(dir), "Resources"),
+	}
+}
+
+func hasCamoufoxMarkers(executable string) bool {
+	for _, rdir := range camoufoxResourceDirs(executable) {
+		if _, err := os.Stat(filepath.Join(rdir, "camoufox.cfg")); err == nil {
+			return true
+		}
+		if _, err := os.Stat(filepath.Join(rdir, "properties.json")); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func readApplicationINI(executable string) (appName string, vendor string, version string, buildID string, err error) {
+	for _, rdir := range camoufoxResourceDirs(executable) {
+		data, readErr := os.ReadFile(filepath.Join(rdir, "application.ini"))
 		if errors.Is(readErr, os.ErrNotExist) {
 			continue
 		}
 		if readErr != nil {
-			return "", "", "", fmt.Errorf("读取 application.ini: %w", readErr)
+			return "", "", "", "", fmt.Errorf("读取 application.ini: %w", readErr)
 		}
 		var section string
 		scanner := bufio.NewScanner(bytes.NewReader(data))
@@ -269,6 +315,8 @@ func readApplicationINI(executable string) (appName string, version string, buil
 				switch strings.TrimSpace(key) {
 				case "Name":
 					appName = strings.TrimSpace(val)
+				case "Vendor":
+					vendor = strings.TrimSpace(val)
 				case "Version":
 					version = strings.TrimSpace(val)
 				case "BuildID":
@@ -277,10 +325,10 @@ func readApplicationINI(executable string) (appName string, version string, buil
 			}
 		}
 		if version != "" {
-			return appName, version, buildID, nil
+			return appName, vendor, version, buildID, nil
 		}
 	}
-	return "", "", "", errors.New("缺少 application.ini 版本信息")
+	return "", "", "", "", errors.New("缺少 application.ini 版本信息")
 }
 
 func omniJarPath(executable string, hostOS string) string {
@@ -513,7 +561,7 @@ func detectLocalInstallationsForOS(opts DetectOptions, hostOS string) LocalCatal
 
 	// 3. 插件数据目录与运行目录下手动放置的 Camoufox（仅只读探测，绝不下载）
 	for _, extraDir := range opts.ExtraDirs {
-		extraDir = strings.TrimSpace(extraDir)
+		extraDir = expandHomePath(extraDir)
 		if extraDir == "" {
 			continue
 		}
@@ -532,15 +580,29 @@ func detectLocalInstallationsForOS(opts DetectOptions, hostOS string) LocalCatal
 		scanSubdirs(filepath.Join(runtimeDir, "camoufox-versions"), "aistudio2api_desktop")
 	}
 
-	// 5. 当前工作目录及可执行文件旁已有 runtime/camoufox
+	// 5. 当前工作目录、可执行文件旁、及用户常见共享 runtime 目录（~/runtime、~/.aistudio2api/runtime、~/.gemini-web2api/runtime、~/.cli-proxy-api/runtime）
 	var runtimeDirs []string
+	appendRuntimeDir := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir != "" && !slices.Contains(runtimeDirs, dir) {
+			runtimeDirs = append(runtimeDirs, dir)
+		}
+	}
 	if abs, err := filepath.Abs("runtime"); err == nil {
-		runtimeDirs = append(runtimeDirs, abs)
+		appendRuntimeDir(abs)
 	}
 	if self, err := os.Executable(); err == nil {
-		if abs, absErr := filepath.Abs(filepath.Join(filepath.Dir(self), "runtime")); absErr == nil && !slices.Contains(runtimeDirs, abs) {
-			runtimeDirs = append(runtimeDirs, abs)
+		exeDir := filepath.Dir(self)
+		if abs, absErr := filepath.Abs(filepath.Join(exeDir, "runtime")); absErr == nil {
+			appendRuntimeDir(abs)
 		}
+		_ = addCandidate(filepath.Join(exeDir, "camoufox"), "runtime", false)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		appendRuntimeDir(filepath.Join(home, "runtime"))
+		appendRuntimeDir(filepath.Join(home, ".aistudio2api", "runtime"))
+		appendRuntimeDir(filepath.Join(home, ".gemini-web2api", "runtime"))
+		appendRuntimeDir(filepath.Join(home, ".cli-proxy-api", "runtime"))
 	}
 	for _, runtimeDir := range runtimeDirs {
 		_ = addCandidate(filepath.Join(runtimeDir, "camoufox"), "runtime", false)
@@ -704,19 +766,24 @@ func platformAppDirs(hostOS string) []string {
 	case "darwin":
 		dirs = append(dirs, "/Applications/Camoufox.app")
 		if home != "" {
-			dirs = append(dirs, filepath.Join(home, "Applications", "Camoufox.app"))
+			dirs = append(dirs,
+				filepath.Join(home, "Applications", "Camoufox.app"),
+				filepath.Join(home, "Library", "Application Support", "camoufox"),
+			)
 		}
 	case "windows":
 		for _, root := range []string{
 			strings.TrimSpace(os.Getenv("ProgramFiles")),
 			strings.TrimSpace(os.Getenv("ProgramFiles(x86)")),
+			strings.TrimSpace(os.Getenv("LOCALAPPDATA")),
+			strings.TrimSpace(os.Getenv("APPDATA")),
 		} {
 			if root != "" {
-				dirs = append(dirs, filepath.Join(root, "Camoufox"))
+				dirs = append(dirs,
+					filepath.Join(root, "Camoufox"),
+					filepath.Join(root, "Programs", "Camoufox"),
+				)
 			}
-		}
-		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
-			dirs = append(dirs, filepath.Join(local, "Programs", "Camoufox"))
 		}
 	case "linux":
 		dirs = append(dirs,
@@ -724,7 +791,12 @@ func platformAppDirs(hostOS string) []string {
 			"/usr/local/lib/camoufox",
 			"/usr/lib/camoufox",
 			"/usr/share/camoufox",
+			"/usr/local/bin/camoufox",
+			"/usr/bin/camoufox",
 		)
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, ".local", "share", "camoufox"))
+		}
 	}
 	return dirs
 }
@@ -733,8 +805,16 @@ func camoufoxDefaultCacheDirs(hostOS string) []string {
 	var dirs []string
 	switch hostOS {
 	case "windows":
-		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
-			dirs = append(dirs, filepath.Join(local, "camoufox", "camoufox", "Cache"))
+		for _, root := range []string{
+			strings.TrimSpace(os.Getenv("LOCALAPPDATA")),
+			strings.TrimSpace(os.Getenv("APPDATA")),
+		} {
+			if root != "" {
+				dirs = append(dirs,
+					filepath.Join(root, "camoufox", "camoufox", "Cache"),
+					filepath.Join(root, "camoufox", "Cache"),
+				)
+			}
 		}
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			dirs = append(dirs, filepath.Join(home, ".cache", "camoufox"))
@@ -746,7 +826,8 @@ func camoufoxDefaultCacheDirs(hostOS string) []string {
 	default:
 		if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
 			dirs = append(dirs, filepath.Join(xdg, "camoufox"))
-		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			dirs = append(dirs, filepath.Join(home, ".cache", "camoufox"))
 		}
 	}

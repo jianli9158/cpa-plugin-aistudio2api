@@ -75,6 +75,42 @@ func TestBuildLoginLaunchConfigAdaptsVersionAndFontsWithoutMutatingSaved(t *test
 	if prefsWithFonts["network.proxy.socks_version"] != 5 || prefsWithFonts["network.proxy.socks_remote_dns"] != true {
 		t.Fatalf("expected socks5 remote dns prefs, got %+v", prefsWithFonts)
 	}
+
+	// Cross-version properties.json filtering drops unsupported and removed keys on launch copy only
+	foxDir := t.TempDir()
+	foxExe := filepath.Join(foxDir, "camoufox-bin")
+	if err := os.WriteFile(foxExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	propsJSON := `[
+		{"property": "navigator.userAgent", "type": "str"},
+		{"property": "headers.User-Agent", "type": "str"},
+		{"property": "navigator.language", "type": "str"},
+		{"property": "cpu:vendor", "type": "str", "removed": "159.0-beta.35"}
+	]`
+	if err := os.WriteFile(filepath.Join(foxDir, "properties.json"), []byte(propsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseWithExtra := map[string]any{
+		"navigator.userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0",
+		"headers.User-Agent":  "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0",
+		"navigator.language":  "en-US",
+		"cpu:vendor":          "GenuineIntel",
+		"media:spoof_codecs":  true,
+	}
+	filtered := buildLoginLaunchConfig(baseWithExtra, nil, BuildInfo{Path: foxExe, Version: "152.0.4-beta.29", FirefoxMajor: 152}, "linux")
+	if _, ok := filtered["cpu:vendor"]; ok {
+		t.Fatalf("expected removed property cpu:vendor to be filtered out")
+	}
+	if _, ok := filtered["media:spoof_codecs"]; ok {
+		t.Fatalf("expected unsupported property media:spoof_codecs to be filtered out")
+	}
+	if _, ok := filtered["navigator.language"]; !ok {
+		t.Fatalf("expected supported property navigator.language preserved")
+	}
+	if _, ok := baseWithExtra["media:spoof_codecs"]; !ok {
+		t.Fatalf("base fingerprint map must not be mutated by properties filtering")
+	}
 }
 
 func TestWindowsFontconfigSupportsGroupsAndLegacyLayout(t *testing.T) {

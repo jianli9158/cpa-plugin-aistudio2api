@@ -180,7 +180,56 @@ func buildLoginLaunchConfig(base map[string]any, prof *AccountProfile, build Bui
 	if prof != nil {
 		applyAccountProfileLaunchConfig(config, *prof)
 	}
+	// 按目标 Camoufox 二进制的 properties.json 过滤该版本不支持或已移除的键，兼容 135/142/152/158/159+ 任意本机版本
+	if build.Path != "" {
+		config = filterConfigForBinary(build.Path, config)
+	}
 	return config
+}
+
+// filterConfigForBinary 读取目标 Camoufox 的 properties.json，过滤该构建不支持或已标记 removed 的键（仅作用于本次启动内存副本）
+func filterConfigForBinary(execPath string, cfg map[string]any) map[string]any {
+	supported := loadSupportedProperties(execPath)
+	if len(supported) == 0 {
+		return cfg
+	}
+	for key := range cfg {
+		if !supported[key] {
+			delete(cfg, key)
+		}
+	}
+	return cfg
+}
+
+func loadSupportedProperties(execPath string) map[string]bool {
+	target := strings.TrimSpace(execPath)
+	if target == "" {
+		return nil
+	}
+	if resolved, err := filepath.EvalSymlinks(target); err == nil && resolved != "" {
+		target = resolved
+	}
+	for _, rdir := range camoufoxResourceDirs(target) {
+		raw, err := os.ReadFile(filepath.Join(rdir, "properties.json"))
+		if err != nil {
+			continue
+		}
+		var entries []struct {
+			Property string `json:"property"`
+			Removed  string `json:"removed"`
+		}
+		if err := json.Unmarshal(raw, &entries); err != nil || len(entries) == 0 {
+			continue
+		}
+		out := make(map[string]bool, len(entries))
+		for _, entry := range entries {
+			if entry.Property != "" && strings.TrimSpace(entry.Removed) == "" {
+				out[entry.Property] = true
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 // buildLoginPreferences 构造隔离登录用 user.js 首选项（只读外部 Camoufox，不注入 Worker 专用无头/跳过绘制偏好）
@@ -483,6 +532,9 @@ func normalizeBiDiEndpoint(endpoint string) string {
 
 // windowsFontconfig 在临时 profile 目录内生成只读 fontconfig 配置（兼容新版 fonts/groups.json 与旧版 fonts/windows）
 func windowsFontconfig(executablePath string, profile string) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(executablePath); err == nil && resolved != "" {
+		executablePath = resolved
+	}
 	directory := filepath.Dir(executablePath)
 	data, err := os.ReadFile(filepath.Join(directory, "fontconfig", "windows", "fonts.conf"))
 	if err != nil {

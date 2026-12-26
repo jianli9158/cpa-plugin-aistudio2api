@@ -271,3 +271,64 @@ func TestValidateExecutableRejectsNonExecutableOnUnix(t *testing.T) {
 		t.Fatalf("expected error for non-executable binary %s", exe)
 	}
 }
+
+func TestHomeRuntimeAndSymlinkDetection(t *testing.T) {
+	InvalidateDetectionCache()
+	t.Cleanup(InvalidateDetectionCache)
+
+	t.Setenv("CAMOUFOX_PATH", "")
+	t.Setenv("AISTUDIO2API_CAMOUFOX_PATH", "")
+	t.Setenv("CAMOUFOX_INSTALL_DIR", "")
+	t.Setenv("PLAYWRIGHT_BROWSERS_PATH", "")
+
+	tmp := t.TempDir()
+	hostOS := runtime.GOOS
+	if hostOS == "windows" {
+		t.Setenv("USERPROFILE", tmp)
+	} else {
+		t.Setenv("HOME", tmp)
+	}
+
+	// Simulate ~/runtime/camoufox (like standalone camoufox 152) and ~/.cli-proxy-api/runtime/camoufox
+	homeRuntimeDir := filepath.Join(tmp, "runtime", "camoufox")
+	exe152 := createFakeCamoufoxInstall(t, homeRuntimeDir, hostOS, "152.0.4-beta.29", struct {
+		name          string
+		bidiStealth   bool
+		withWinFonts  bool
+		nonExecutable bool
+		customExeName string
+	}{})
+
+	catalog := DetectLocalInstallations(DetectOptions{})
+	found152 := false
+	for _, item := range catalog.Installations {
+		if canonicalPathKey(item.Path, hostOS) == canonicalPathKey(exe152, hostOS) {
+			found152 = true
+			if item.FirefoxMajor != 152 || item.Source != "runtime" {
+				t.Fatalf("unexpected ~/runtime/camoufox item: %+v", item)
+			}
+		}
+	}
+	if !found152 {
+		t.Fatalf("expected ~/runtime/camoufox to be detected, got %+v", catalog.Installations)
+	}
+
+	// Symlink in PATH/bin pointing to real Camoufox executable resolves application.ini cleanly
+	if hostOS != "windows" {
+		binDir := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(binDir, "camoufox")
+		if err := os.Symlink(exe152, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		resolvedExe, build, err := ValidateExecutablePath(linkPath)
+		if err != nil {
+			t.Fatalf("ValidateExecutablePath symlink failed: %v", err)
+		}
+		if canonicalPathKey(resolvedExe, hostOS) != canonicalPathKey(exe152, hostOS) || build.FirefoxMajor != 152 {
+			t.Fatalf("unexpected symlink validation result: exe=%s build=%+v", resolvedExe, build)
+		}
+	}
+}
