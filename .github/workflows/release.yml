@@ -195,7 +195,7 @@ jobs:
               fi
               LDFLAGS="-s -w -extldflags '-Wl,--version-script=${PWD}/cmd/aistudio2api-plugin/exports_linux.map -Wl,--gc-sections'"
             elif [ "${{ matrix.goos }}" = "windows" ]; then
-              LDFLAGS="-s -w -extldflags '-Wl,${PWD}/cmd/aistudio2api-plugin/exports_windows.def -Wl,--gc-sections'"
+              LDFLAGS="-s -w -extldflags '-Wl,--exclude-all-symbols -Wl,--exclude-libs,ALL -Wl,${PWD}/cmd/aistudio2api-plugin/exports_windows.def -Wl,--gc-sections'"
             fi
             go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/aistudio2api-plugin
             if [ "${{ matrix.goos }}" = "linux" ]; then
