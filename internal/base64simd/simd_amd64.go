@@ -3,6 +3,7 @@
 package base64simd
 
 import (
+	"encoding/base64"
 	"unsafe"
 
 	"golang.org/x/sys/cpu"
@@ -23,7 +24,7 @@ func validateAVX2(src *byte, n int) int
 func scanJSONSafeAVX2(src *byte, n int) int
 
 func encodeSIMD(dst, src []byte) int {
-	if !hasAVX2 || len(src) < 28 || len(dst) < EncodedLen(len(src)) {
+	if !hasAVX2 || len(src) < 28 || len(dst) < base64.StdEncoding.EncodedLen(len(src)) {
 		return 0
 	}
 	return encodeAVX2(unsafe.SliceData(dst), unsafe.SliceData(src), len(src))

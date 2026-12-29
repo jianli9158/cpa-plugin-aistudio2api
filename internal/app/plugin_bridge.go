@@ -241,7 +241,6 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 	cur := rt.Manager.current
 	var adaptiveLogin *aistudio.AdaptiveLoginDriver
 	var ra *runtimeAdmin
-	var prevGlobalProxy string
 	if cur != nil {
 		// 仅保留与当前已建实例强绑定的结构性字段（AuthStates、WAABackend），
 		// 这样修改数据目录或 WAA 后端后手动重启服务仍会触发 lifecycle.go 的实例重建。
@@ -251,7 +250,6 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 		cur.config = updatedCurCfg
 		if adminInst, ok := cur.admin.(*runtimeAdmin); ok && adminInst != nil {
 			ra = adminInst
-			prevGlobalProxy = ra.currentGlobalProxy()
 			ra.setConfig(updatedCurCfg)
 			if drv, ok := ra.login.(*aistudio.AdaptiveLoginDriver); ok {
 				adaptiveLogin = drv
@@ -273,17 +271,14 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 	)
 	if ts, ok := cur.service.(*trackedService); ok && ts != nil {
 		ts.ApplyHotConfig(cfg)
-		proxyList, globalProxy, _, _ := resolveProxyConfig(cfg.Proxy)
-		if err := ts.setSharedGlobalProxy(globalProxy); err != nil && ts.requests != nil {
-			ts.requests.log("service", "WARN", "热重载全局代理失败", "error", err)
-		}
-		if ra != nil && ra.proxies != nil {
-			if changed, err := ra.proxies.SetProxies(prevGlobalProxy, proxyList); err != nil {
-				if ts.requests != nil {
-					ts.requests.log("service", "WARN", "热重载代理池失败", "error", err)
-				}
-			} else if len(changed) > 0 {
-				ra.rebindAccounts(changed)
+		if ra != nil {
+			if err := ra.ApplyProxy(cfg.Proxy); err != nil && ts.requests != nil {
+				ts.requests.log("service", "WARN", "热重载代理池失败", "error", err)
+			}
+		} else {
+			_, globalProxy, _, _ := resolveProxyConfig(cfg.Proxy)
+			if err := ts.setSharedGlobalProxy(globalProxy); err != nil && ts.requests != nil {
+				ts.requests.log("service", "WARN", "热重载全局代理失败", "error", err)
 			}
 		}
 		accounts := apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts)

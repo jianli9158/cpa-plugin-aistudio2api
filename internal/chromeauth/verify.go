@@ -21,6 +21,9 @@ import (
 
 const aiStudioChatURL = "https://aistudio.google.com/prompts/new_chat"
 
+// MaxCookieAge 是 Chrome 允许 Cookie 从写入到到期的最长时长，即 400 天，更晚的到期时间按它截断
+const MaxCookieAge = 400 * 24 * time.Hour
+
 // maxCookieAuthUsers 是识别同一份 Cookie 中会话的序号上限
 const maxCookieAuthUsers = 10
 

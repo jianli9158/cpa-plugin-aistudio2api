@@ -203,6 +203,12 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 			}
 			if mapped := p.resolveConfiguredModelMapping(clean); mapped != "" {
 				clean = mapped
+			} else if stripped, had1M := aistudio.CutOneMillionContext(clean); had1M && stripped != "" {
+				if mapped := p.resolveConfiguredModelMapping(stripped); mapped != "" {
+					clean = mapped
+				} else {
+					clean = stripped
+				}
 			}
 			if p.isModelHidden(clean) {
 				return pluginapi.ModelRouteResponse{Handled: false}, nil
@@ -248,12 +254,16 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 
 	cfg := p.Config()
 	routeUnprefixed := boolOrDefault(cfg.RouteUnprefixedModels, true)
-	if routeUnprefixed && p.hasReadyAccount() && p.isKnownModel(model) && !p.isModelExcluded(model) && !p.isModelHidden(model) {
+	targetModel := model
+	if stripped, had1M := aistudio.CutOneMillionContext(model); had1M && stripped != "" {
+		targetModel = stripped
+	}
+	if routeUnprefixed && p.hasReadyAccount() && p.isKnownModel(model) && !p.isModelExcluded(model) && !p.isModelExcluded(targetModel) && !p.isModelHidden(model) && !p.isModelHidden(targetModel) {
 		return pluginapi.ModelRouteResponse{
 			Handled:     true,
 			TargetKind:  pluginapi.ModelRouteTargetSelf,
 			Target:      PluginID,
-			TargetModel: model,
+			TargetModel: targetModel,
 			Reason:      "routed AI Studio model to aistudio2api",
 		}, nil
 	}
@@ -291,10 +301,12 @@ func (p *Plugin) isKnownModel(modelID string) bool {
 			break
 		}
 	}
+	clean, _ = aistudio.CutOneMillionContext(clean)
 	clean = strings.TrimSuffix(clean, "-search")
 	if base, _, err := aistudio.ApplyModelSuffix(clean, aistudio.GenerationConfig{}); err == nil && base != "" {
 		clean = base
 	}
+	clean, _ = aistudio.CutOneMillionContext(clean)
 	clean = strings.TrimSuffix(clean, "-search")
 	if base, _, err := aistudio.ApplyModelSuffix(clean, aistudio.GenerationConfig{}); err == nil && base != "" {
 		clean = base

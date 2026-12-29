@@ -15,9 +15,13 @@ func TestBrowserRoundTripperFirefoxHTTP2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport := roundTripper.(*browserRoundTripper).transport
-	if transport.ReadIdleTimeout != 58*time.Second || transport.PingTimeout != 8*time.Second {
-		t.Fatalf("PING 阈值=%s 超时=%s，应为 Firefox 默认的 58s 与 8s", transport.ReadIdleTimeout, transport.PingTimeout)
+	brt := roundTripper.(*browserRoundTripper)
+	transport := brt.transport
+	if brt.pool == nil || firefoxPingThreshold != 58*time.Second || firefoxPingTimeout != 8*time.Second {
+		t.Fatalf("PING 阈值=%s 超时=%s pool=%v，应由 browserConnPool 以 Firefox 默认 58s/8s 驱动", firefoxPingThreshold, firefoxPingTimeout, brt.pool)
+	}
+	if transport.ReadIdleTimeout != 0 || transport.PingTimeout != 0 {
+		t.Fatalf("http2.Transport ReadIdleTimeout=%s PingTimeout=%s，应置 0 由 browserConnPool 统一接管 PING", transport.ReadIdleTimeout, transport.PingTimeout)
 	}
 	settings := map[http2.SettingID]uint32{http2.SettingHeaderTableSize: 65536, http2.SettingEnablePush: 0, http2.SettingInitialWindowSize: 131072, http2.SettingMaxFrameSize: 16384}
 	order := []http2.SettingID{http2.SettingHeaderTableSize, http2.SettingEnablePush, http2.SettingInitialWindowSize, http2.SettingMaxFrameSize}

@@ -67,7 +67,7 @@ func TestMediaDirectoryLimit(t *testing.T) {
 	setUsed(name(1), -5)
 	setUsed(mediaFileName(first), -4)
 	link := aistudio.Content{Role: aistudio.RoleAssistant, Parts: []aistudio.Part{{Text: "![media](http://127.0.0.1:2048/media/" + name(3) + ")"}}}
-	if err := server.restoreMediaLinks([]aistudio.Content{link}); err != nil {
+	if err := server.restoreAssistantImages([]aistudio.Content{link}); err != nil {
 		t.Fatal(err)
 	}
 	second := aistudio.Blob{MIME: "image/png", Data: []byte("second-new")}

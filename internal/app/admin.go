@@ -25,7 +25,14 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/egress"
 )
 
-// runtimeAdmin 投影运行时权威状态
+// runtimeAdmin 实现单代生成服务的管理端操作、状态快照推送与账户生命周期协调
+// 锁归属（除 applyProxyMu 先于 proxyMu 外互不嵌套）：
+//   - publishMu：串行化管理页 SSE 状态快照的生成与推送，保证先生成的快照先到达
+//   - applyProxyMu：串行化更换出口
+//   - proxyMu：保护 globalProxy、activeProxy、followSystem 的读写
+//   - configMu：保护 config 的读写
+//   - probeMu：保护代理池后台探测协程取消函数 probeCancel，释锁后再调用 cancel
+//   - transitionMu：保护各账户进行中的后台收尾表 transitions，释锁后再取消或等待完成
 type runtimeAdmin struct {
 	// publishMu 串行化状态快照的生成与推送
 	publishMu   sync.Mutex
@@ -36,10 +43,21 @@ type runtimeAdmin struct {
 	requests    *requestRegistry
 	login       aistudio.IsolatedLoginDriver
 	workers     *accountWorkerManager
-	configPath string
-	configMu   sync.RWMutex
-	config     config.Config
-	proxies    *aistudio.ProxyPool
+	configPath  string
+	configMu    sync.RWMutex
+	config      config.Config
+	proxies     *aistudio.ProxyPool
+	proxyMu     sync.RWMutex
+	globalProxy string
+	activeProxy string
+	probeMu     sync.Mutex
+	probeCancel context.CancelFunc
+
+	applyProxyMu sync.Mutex
+	// directCheck 在后台确认直连期间持有，同一时刻只确认一次
+	directCheck sync.Mutex
+	// followSystem 表示 PROXY 留空，出口随系统代理
+	followSystem bool
 
 	transitionMu sync.Mutex
 	// transitions 是各账户进行中的后台收尾：启停收尾与添加、导入、登录后的目录同步
@@ -476,6 +494,80 @@ func (admin *runtimeAdmin) syncedAccount(account *aistudio.Account) (api.AdminAc
 	return admin.account(account.ID)
 }
 
+// upsertAccount 在 id 对应的账户已存在时就地更新其认证状态并保留运行态资源绑定（原备注为空时才填入默认备注），否则以 accountConfig 新增账户
+func (admin *runtimeAdmin) upsertAccount(
+	ctx context.Context,
+	id string,
+	accountConfig aistudio.AccountConfig,
+	state aistudio.StorageState,
+	fingerprintDirectory string,
+) (*aistudio.Account, error) {
+	if existing := admin.accountID(id); existing != "" {
+		return admin.updateImportedAccount(ctx, existing, accountConfig.AuthUser, accountConfig.Note, state, fingerprintDirectory)
+	}
+	return admin.addAccount(accountConfig, state, fingerprintDirectory)
+}
+
+// accountID 返回与 id 不区分大小写相同的已有账户 ID，没有时为空
+func (admin *runtimeAdmin) accountID(id string) string {
+	for _, status := range admin.pool.Status() {
+		if strings.EqualFold(status.ID, strings.TrimSpace(id)) {
+			return status.ID
+		}
+	}
+	return ""
+}
+
+// updateImportedAccount 就地替换已有账户的 Cookie、认证材料与会话序号并重置 Worker
+// 保留 runtime-state.json 中的文件资源绑定与模型资格，仅在原备注为空时补填 defaultNote
+func (admin *runtimeAdmin) updateImportedAccount(
+	ctx context.Context,
+	accountID string,
+	authUser int,
+	defaultNote string,
+	state aistudio.StorageState,
+	fingerprintDirectory string,
+) (*aistudio.Account, error) {
+	return admin.replaceLogin(ctx, accountID, authUser, defaultNote, state, fingerprintDirectory, func(account *aistudio.Account) error {
+		return admin.pool.MarkReady(account.ID)
+	})
+}
+
+// replaceLogin 停止账户的 Worker 后替换其登录状态、指纹与会话序号，publish 更新账户池中的状态与模型
+func (admin *runtimeAdmin) replaceLogin(
+	ctx context.Context,
+	accountID string,
+	authUser int,
+	defaultNote string,
+	state aistudio.StorageState,
+	fingerprintDirectory string,
+	publish func(*aistudio.Account) error,
+) (*aistudio.Account, error) {
+	lease, err := admin.acquireAccount(ctx, accountID)
+	if err != nil {
+		return nil, accountOperationError(err)
+	}
+	account := lease.Account()
+	if err := admin.workers.Reset(account.ID); err != nil {
+		return nil, errors.Join(err, lease.Release())
+	}
+	if err := replaceAccountState(lease, state, fingerprintDirectory); err != nil {
+		return nil, errors.Join(err, lease.Release())
+	}
+	_ = removePairingRenewal(account.Directory)
+	if err := setImportedAccountConfig(lease, authUser, defaultNote, admin.workers.prepareUpdate); err != nil {
+		return nil, errors.Join(err, lease.Release())
+	}
+	if err := admin.service.changeModels(func() error {
+		return publish(account)
+	}); err != nil {
+		return nil, errors.Join(err, lease.Release())
+	}
+	if err := lease.Release(); err != nil {
+		return nil, err
+	}
+	return account, nil
+}
 func (admin *runtimeAdmin) addAccount(
 	accountConfig aistudio.AccountConfig,
 	state aistudio.StorageState,
@@ -1000,7 +1092,7 @@ func (admin *runtimeAdmin) syncVerifiedCookies(ctx context.Context, accountID st
 	if err != nil {
 		return err
 	}
-	currentState, err := lease.CachedStorageState()
+	currentState, err := lease.ReloadStorageState()
 	if err != nil {
 		return errors.Join(err, lease.Release())
 	}
@@ -1040,67 +1132,13 @@ func signingCookiesChanged(previous, next []aistudio.StateCookie) bool {
 
 // saveLogin 以浏览器登录得到的认证状态与指纹目录替换账户的登录状态，重建该账户的 Worker 并返回账户
 func (admin *runtimeAdmin) saveLogin(ctx context.Context, accountID string, state aistudio.StorageState, fingerprintDirectory string) (*aistudio.Account, error) {
-	lease, err := admin.acquireAccount(ctx, accountID)
-	if err != nil {
-		return nil, accountOperationError(err)
-	}
-	account := lease.Account()
-	if err := admin.workers.Reset(account.ID); err != nil {
-		return nil, errors.Join(err, lease.Release())
-	}
-	if err := replaceAccountState(lease, state, fingerprintDirectory); err != nil {
-		return nil, errors.Join(err, lease.Release())
-	}
-	if err := resetCookieAuthUser(lease, admin.workers.prepareUpdate); err != nil {
-		return nil, errors.Join(err, lease.Release())
-	}
-	if err := admin.service.changeModels(func() error {
+	return admin.replaceLogin(ctx, accountID, 0, "", state, fingerprintDirectory, func(account *aistudio.Account) error {
 		return errors.Join(
 			admin.pool.MarkReady(account.ID),
 			admin.pool.ResetModelAccess(account.ID),
 			admin.pool.SetCatalog(account.ID, account.BenefitTier, nil),
 		)
-	}); err != nil {
-		return nil, errors.Join(err, lease.Release())
-	}
-	if err := lease.Release(); err != nil {
-		return nil, err
-	}
-	return account, nil
-}
-
-// updateImportedAccount 在已存在的账户上替换认证状态与可选指纹，重建 Worker 并返回账户，仅在账户备注为空时补填 defaultNote
-func (admin *runtimeAdmin) updateImportedAccount(
-	ctx context.Context,
-	accountID string,
-	authUser int,
-	defaultNote string,
-	state aistudio.StorageState,
-	fingerprintDirectory string,
-) (*aistudio.Account, error) {
-	lease, err := admin.acquireAccount(ctx, accountID)
-	if err != nil {
-		return nil, accountOperationError(err)
-	}
-	account := lease.Account()
-	if err := admin.workers.Reset(account.ID); err != nil {
-		return nil, errors.Join(err, lease.Release())
-	}
-	if err := replaceAccountState(lease, state, fingerprintDirectory); err != nil {
-		return nil, errors.Join(err, lease.Release())
-	}
-	if err := setImportedAccountConfig(lease, authUser, defaultNote, admin.workers.prepareUpdate); err != nil {
-		return nil, errors.Join(err, lease.Release())
-	}
-	if err := admin.service.changeModels(func() error {
-		return admin.pool.MarkReady(account.ID)
-	}); err != nil {
-		return nil, errors.Join(err, lease.Release())
-	}
-	if err := lease.Release(); err != nil {
-		return nil, err
-	}
-	return account, nil
+	})
 }
 
 // setImportedAccountConfig 在重新导入时同步会话序号，并在原备注为空时填入 defaultNote
@@ -1344,11 +1382,32 @@ func (admin *runtimeAdmin) proxyPoolStatus() []api.AdminProxy {
 	return pool
 }
 
+// setProxyState 记下正在使用的出口，followSystem 表示 PROXY 留空、使用系统代理或直连
+func (admin *runtimeAdmin) setProxyState(globalProxy, activeProxy string, followSystem bool) {
+	trimmedGlobal := strings.TrimSpace(globalProxy)
+	trimmedActive := strings.TrimSpace(activeProxy)
+	admin.proxyMu.Lock()
+	admin.followSystem = followSystem
+	admin.globalProxy = trimmedGlobal
+	admin.activeProxy = trimmedActive
+	admin.proxyMu.Unlock()
+	admin.configMu.Lock()
+	admin.config.Proxy = trimmedActive
+	admin.configMu.Unlock()
+}
+
 func (admin *runtimeAdmin) currentGlobalProxy() string {
 	if admin == nil || admin.service == nil {
 		return ""
 	}
 	return admin.service.currentCamoufoxProxy()
+}
+
+func (admin *runtimeAdmin) currentActiveProxy() string {
+	admin.proxyMu.RLock()
+	proxy := admin.activeProxy
+	admin.proxyMu.RUnlock()
+	return proxy
 }
 
 func (admin *runtimeAdmin) currentConfigProxy() string {
@@ -1362,6 +1421,86 @@ func (admin *runtimeAdmin) setConfig(cfg config.Config) {
 	admin.configMu.Lock()
 	admin.config = cfg
 	admin.configMu.Unlock()
+}
+
+// ApplyProxy 热更新全局默认代理与代理池：更新传输、续签与 Worker 配置，并通过后台排空换绑重建受影响账户的 Worker，不中断进行中的请求
+func (admin *runtimeAdmin) ApplyProxy(rawProxy string) error {
+	admin.applyProxyMu.Lock()
+	defer admin.applyProxyMu.Unlock()
+	return admin.applyProxyLocked(rawProxy)
+}
+
+// refreshSystemProxy 在 PROXY 留空时重新读取系统代理，与正在使用的出口不同时换用
+// 系统代理被清空时先在后台确认直连能连上才换：代理软件退出后直连多半不通，留在原代理上请求立即报错，代理重新打开即可用
+// 返回是否已换用出现或更换后的系统代理
+func (admin *runtimeAdmin) refreshSystemProxy() bool {
+	switch system, changed := admin.systemProxyChange(); {
+	case !changed:
+	case system != "":
+		admin.followSystemProxy()
+		return true
+	case admin.directCheck.TryLock():
+		go func() {
+			defer admin.directCheck.Unlock()
+			if checkProxy(admin.lifecycle, "") == nil {
+				admin.followSystemProxy()
+			}
+		}()
+	}
+	return false
+}
+
+// systemProxyChange 返回当前的系统代理，以及 PROXY 留空且它与正在使用的出口不同
+func (admin *runtimeAdmin) systemProxyChange() (string, bool) {
+	system := systemProxy()
+	admin.proxyMu.RLock()
+	defer admin.proxyMu.RUnlock()
+	return system, admin.followSystem && system != admin.activeProxy
+}
+
+// followSystemProxy 把出口换成当前的系统代理
+func (admin *runtimeAdmin) followSystemProxy() {
+	admin.applyProxyMu.Lock()
+	defer admin.applyProxyMu.Unlock()
+	system, changed := admin.systemProxyChange()
+	if !changed {
+		return
+	}
+	egress := "直连"
+	if system != "" {
+		egress = redactedProxy(system)
+	}
+	admin.requests.log("service", "INFO", "系统代理已变化，换用新的出口", "egress", egress)
+	if err := admin.applyProxyLocked(""); err != nil {
+		admin.requests.log("service", "WARN", "代理改绑失败", "error", err)
+	}
+}
+
+// applyProxyLocked 解析 rawProxy 并换用新的出口，调用方持有 applyProxyMu
+func (admin *runtimeAdmin) applyProxyLocked(rawProxy string) error {
+	if admin.proxies == nil || admin.service == nil {
+		return nil
+	}
+	proxyList, globalProxy, activeProxy, fromSystem := resolveProxyConfig(rawProxy)
+	followSystem := fromSystem || len(proxyList) == 0
+	prevGlobal := admin.currentGlobalProxy()
+	prevActive := admin.currentActiveProxy()
+	if activeProxy == prevActive && globalProxy == prevGlobal {
+		admin.setProxyState(globalProxy, activeProxy, followSystem)
+		return nil
+	}
+	if err := admin.service.setSharedGlobalProxy(globalProxy); err != nil {
+		return err
+	}
+	admin.setProxyState(globalProxy, activeProxy, followSystem)
+	changed, err := admin.proxies.SetProxies(prevGlobal, proxyList)
+	admin.syncProxyProbe(len(proxyList), true)
+	if len(changed) > 0 {
+		admin.rebindAccounts(changed)
+	} else {
+		admin.publishRuntimeSnapshot(admin.lifecycle)
+	}
+	return err
 }
 
 func (admin *runtimeAdmin) effectiveProxy(accountProxy string) string {
@@ -1397,6 +1536,7 @@ func adminAccountDTO(status aistudio.AccountStatus) api.AdminAccount {
 		TransitionStep:       string(status.TransitionStep), TransitionIndex: status.TransitionIndex, TransitionTotal: status.TransitionTotal,
 		VerificationRequired: status.VerificationRequired,
 		DeviceBoundSession:   status.DeviceBoundSession && !hasRenewal,
+		LoginExpiring:        status.LoginExpiring,
 		MigratedModels:       status.MigratedModels,
 		CallableModels:       append([]string{}, status.CallableModels...),
 	}

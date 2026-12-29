@@ -96,6 +96,9 @@ func PageDenial(location *url.URL) *AccessDenial {
 // StartupStage 表示 WAA runtime 的启动阶段
 type StartupStage string
 
+// CloseTimeout 是正常关闭一个浏览器 Worker 的最长时间上限
+const CloseTimeout = 36 * time.Second
+
 const (
 	StartupPreparingBrowser StartupStage = "preparing_browser"
 	StartupLaunchingBrowser StartupStage = "launching_browser"
@@ -126,6 +129,8 @@ type Options struct {
 	PageReady func()
 	// RefreshCookies 在重建 WAA VM 前刷新即将到期的 DBSC 绑定 Cookie，为空时跳过
 	RefreshCookies func(context.Context) error
+	// CookiesChanged 在浏览器中的登录 Cookie 变化后调用，参数与 StorageCookies 的返回值相同；同一 Worker 的调用依次进行
+	CookiesChanged func([]byte)
 }
 
 type prewarmNavigateGateKey struct{}

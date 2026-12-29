@@ -1,6 +1,7 @@
 package resample
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"math/rand/v2"
@@ -116,5 +117,31 @@ func TestPCMInvalidInputsAndExtremeRatioSafe(t *testing.T) {
 	sample := make([]byte, 2000)
 	if out := PCM(sample, 1, 960000, 1001); len(out) == 0 {
 		t.Fatalf("expected non-empty output for extreme downsample ratio")
+	}
+}
+
+// TestStreamMatchesPCM 核对按随机长度分段转换的输出拼接后与整段转换逐字节相同
+func TestStreamMatchesPCM(t *testing.T) {
+	random := rand.New(rand.NewPCG(3, 4))
+	for _, rates := range [][2]int{{24000, 32000}, {24000, 44100}, {24000, 8000}, {48000, 44100}, {24000, 44101}} {
+		for _, frames := range []int{0, 1, 300, 20000} {
+			data := make([]byte, frames*4)
+			for i := range data {
+				data[i] = byte(random.Uint32())
+			}
+			want := PCM(data, 2, rates[0], rates[1])
+			stream := NewStream(2, rates[0], rates[1])
+			var got []byte
+			for rest := data; ; {
+				size := min(random.IntN(2000)*4, len(rest))
+				got = append(got, stream.Write(rest[:size], size == len(rest))...)
+				if rest = rest[size:]; len(rest) == 0 {
+					break
+				}
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("%d 到 %d Hz、%d 帧：分段输出 %d 字节，整段 %d 字节", rates[0], rates[1], frames, len(got), len(want))
+			}
+		}
 	}
 }

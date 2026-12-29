@@ -1714,8 +1714,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.3.10" {
-		t.Fatalf("expected plugin version 1.3.10, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.4.0" {
+		t.Fatalf("expected plugin version 1.4.0, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -2224,4 +2224,55 @@ func TestAuditFixes_MediaPreserve_PollExpired_UpdateEnabled_DataDir_ConcurrentHo
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestModelRouteStripsOneMillionContextSuffix(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	accDir := filepath.Join(tmpDir, "accounts", "one@gmail.com")
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accDir, "account.json"), []byte(`{"label":"one@gmail.com","enabled":true,"locale":"en-US","timezone":"UTC"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accDir, "storage-state.json"), []byte(`{"cookies":[{"name":"SAPISID","value":"123","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-1PSID","value":"456","domain":".google.com","path":"/","expires":-1}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := cpa.NewPlugin(nil)
+	defer func() { _, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, []byte(`{}`)) }()
+	cfgYAML := []byte("data_dir: " + filepath.ToSlash(tmpDir) + "\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register: %v", err)
+	}
+
+	// Prefixed [1m] model must strip [1m] in TargetModel so CPA host matches registered auth.
+	prefixedReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel: "aistudio/gemini-3.8-flash[1m]",
+	})
+	rawPrefixed, err := p.HandleMethod(pluginabi.MethodModelRoute, prefixedReq)
+	if err != nil {
+		t.Fatalf("prefixed [1m] route failed: %v", err)
+	}
+	prefixed := rawPrefixed.(pluginapi.ModelRouteResponse)
+	if !prefixed.Handled || prefixed.TargetModel != "gemini-3.8-flash" {
+		t.Fatalf("expected prefixed [1m] route handled with TargetModel=gemini-3.8-flash, got %+v", prefixed)
+	}
+
+	// Unprefixed [1m] model must also resolve via isKnownModel and strip [1m] in TargetModel.
+	unprefixedReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
+		RequestedModel: "gemini-3.8-flash[1m]",
+	})
+	rawUnprefixed, err := p.HandleMethod(pluginabi.MethodModelRoute, unprefixedReq)
+	if err != nil {
+		t.Fatalf("unprefixed [1m] route failed: %v", err)
+	}
+	unprefixed := rawUnprefixed.(pluginapi.ModelRouteResponse)
+	if !unprefixed.Handled || unprefixed.TargetModel != "gemini-3.8-flash" {
+		t.Fatalf("expected unprefixed [1m] route handled with TargetModel=gemini-3.8-flash, got %+v", unprefixed)
+	}
 }

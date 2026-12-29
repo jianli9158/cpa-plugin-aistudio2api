@@ -277,17 +277,17 @@ func (p *Plugin) buildInternalHTTPRequest(
 		body = patchJSONModelAndStream(body, cleanModel, true, true, stream)
 
 	default:
-		var hasQuestions, hasMessages, hasInput, hasPrompt bool
+		var hasQuestions, hasMessages, hasInput, hasPrompt, hasVoice bool
 		if len(body) > 0 {
 			if cleanModel == "" {
-				fields := gjson.GetManyBytes(body, "model", "questions", "messages", "input", "prompt")
+				fields := gjson.GetManyBytes(body, "model", "questions", "messages", "input", "prompt", "voice")
 				if m := strings.TrimSpace(fields[0].String()); m != "" {
 					cleanModel = strings.TrimPrefix(StripModelPrefix(m, modelPrefix), "models/")
 				}
-				hasQuestions, hasMessages, hasInput, hasPrompt = fields[1].Exists(), fields[2].Exists(), fields[3].Exists(), fields[4].Exists()
+				hasQuestions, hasMessages, hasInput, hasPrompt, hasVoice = fields[1].Exists(), fields[2].Exists(), fields[3].Exists(), fields[4].Exists(), fields[5].Exists()
 			} else {
-				fields := gjson.GetManyBytes(body, "questions", "messages", "input", "prompt")
-				hasQuestions, hasMessages, hasInput, hasPrompt = fields[0].Exists(), fields[1].Exists(), fields[2].Exists(), fields[3].Exists()
+				fields := gjson.GetManyBytes(body, "questions", "messages", "input", "prompt", "voice")
+				hasQuestions, hasMessages, hasInput, hasPrompt, hasVoice = fields[0].Exists(), fields[1].Exists(), fields[2].Exists(), fields[3].Exists(), fields[4].Exists()
 			}
 		}
 		lowerModel := strings.ToLower(cleanModel)
@@ -301,6 +301,9 @@ func (p *Plugin) buildInternalHTTPRequest(
 		case hasInput && strings.Contains(lowerModel, "embedding"):
 			targetPath = "/v1/embeddings"
 			body = patchJSONModelAndStream(body, cleanModel, false, false, false)
+		case hasInput && (hasVoice || strings.Contains(lowerModel, "tts")):
+			targetPath = "/v1/audio/speech"
+			body = patchJSONModelAndStream(body, cleanModel, true, false, false)
 		case hasPrompt && (strings.Contains(lowerModel, "imagen") || strings.Contains(lowerModel, "image")):
 			targetPath = "/v1/images/generations"
 			body = patchJSONModelAndStream(body, cleanModel, false, false, false)

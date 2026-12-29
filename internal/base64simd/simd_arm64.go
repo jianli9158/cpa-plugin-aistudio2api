@@ -2,7 +2,10 @@
 
 package base64simd
 
-import "unsafe"
+import (
+	"encoding/base64"
+	"unsafe"
+)
 
 //go:noescape
 func encodeNEON(dst, src *byte, n int) int
@@ -17,7 +20,7 @@ func validateNEON(src *byte, n int) int
 func scanJSONSafeNEON(src *byte, n int) int
 
 func encodeSIMD(dst, src []byte) int {
-	if len(src) < 48 || len(dst) < EncodedLen(len(src)) {
+	if len(src) < 48 || len(dst) < base64.StdEncoding.EncodedLen(len(src)) {
 		return 0
 	}
 	return encodeNEON(unsafe.SliceData(dst), unsafe.SliceData(src), len(src))
