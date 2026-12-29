@@ -183,19 +183,21 @@ func patchJSONModelAndStream(
 	return body
 }
 
+func (p *Plugin) hasHostCall() bool {
+	p.mu.RLock()
+	has := p.hostCall != nil
+	p.mu.RUnlock()
+	return has
+}
+
 func (p *Plugin) buildInternalHTTPRequest(
 	ctx context.Context,
 	req pluginapi.ExecutorRequest,
 	stream bool,
 ) (*http.Request, error) {
-	cleanModel := StripModelPrefix(req.Model, p.Config().ModelPrefix)
+	modelPrefix := p.Config().ModelPrefix
+	cleanModel := StripModelPrefix(req.Model, modelPrefix)
 	cleanModel = strings.TrimPrefix(cleanModel, "models/")
-	if cleanModel == "" && len(req.Payload) > 0 {
-		if m := strings.TrimSpace(gjson.GetBytes(req.Payload, "model").String()); m != "" {
-			cleanModel = StripModelPrefix(m, p.Config().ModelPrefix)
-			cleanModel = strings.TrimPrefix(cleanModel, "models/")
-		}
-	}
 
 	body := req.Payload
 	format := strings.ToLower(strings.TrimSpace(req.Format))
@@ -211,25 +213,38 @@ func (p *Plugin) buildInternalHTTPRequest(
 
 	switch format {
 	case "gemini":
+		var hasQuestions, hasInstances, hasRequests, hasContent bool
+		if len(body) > 0 {
+			if cleanModel == "" {
+				fields := gjson.GetManyBytes(body, "model", "questions", "instances", "requests", "content")
+				if m := strings.TrimSpace(fields[0].String()); m != "" {
+					cleanModel = strings.TrimPrefix(StripModelPrefix(m, modelPrefix), "models/")
+				}
+				hasQuestions, hasInstances, hasRequests, hasContent = fields[1].Exists(), fields[2].Exists(), fields[3].Exists(), fields[4].Exists()
+			} else {
+				fields := gjson.GetManyBytes(body, "questions", "instances", "requests", "content")
+				hasQuestions, hasInstances, hasRequests, hasContent = fields[0].Exists(), fields[1].Exists(), fields[2].Exists(), fields[3].Exists()
+			}
+		}
 		if cleanModel == "" {
 			cleanModel = "gemini-2.5-flash"
 		}
 		lowerModel := strings.ToLower(cleanModel)
 		switch {
-		case gjson.GetBytes(body, "questions").Exists():
+		case hasQuestions:
 			targetPath = "/v1beta/decisions"
 			body = patchJSONModelAndStream(body, cleanModel, true, false, false)
-		case gjson.GetBytes(body, "instances").Exists():
+		case hasInstances:
 			body = patchJSONModelAndStream(body, cleanModel, false, false, false)
 			if strings.Contains(lowerModel, "veo") {
 				targetPath = "/v1beta/models/" + cleanModel + ":predictLongRunning"
 			} else {
 				targetPath = "/v1beta/models/" + cleanModel + ":predict"
 			}
-		case gjson.GetBytes(body, "requests").Exists() && strings.Contains(lowerModel, "embedding"):
+		case hasRequests && strings.Contains(lowerModel, "embedding"):
 			body = patchJSONModelAndStream(body, cleanModel, false, false, false)
 			targetPath = "/v1beta/models/" + cleanModel + ":batchEmbedContents"
-		case gjson.GetBytes(body, "content").Exists() && strings.Contains(lowerModel, "embedding"):
+		case hasContent && strings.Contains(lowerModel, "embedding"):
 			body = patchJSONModelAndStream(body, cleanModel, false, false, false)
 			targetPath = "/v1beta/models/" + cleanModel + ":embedContent"
 		case stream:
@@ -244,26 +259,49 @@ func (p *Plugin) buildInternalHTTPRequest(
 		}
 
 	case "claude", "anthropic":
+		if cleanModel == "" && len(body) > 0 {
+			if m := strings.TrimSpace(gjson.GetBytes(body, "model").String()); m != "" {
+				cleanModel = strings.TrimPrefix(StripModelPrefix(m, modelPrefix), "models/")
+			}
+		}
 		targetPath = "/v1/messages"
 		body = patchJSONModelAndStream(body, cleanModel, true, true, stream)
 
 	case "openai-response", "openai_response", "responses", "openai-responses", "openai_responses":
+		if cleanModel == "" && len(body) > 0 {
+			if m := strings.TrimSpace(gjson.GetBytes(body, "model").String()); m != "" {
+				cleanModel = strings.TrimPrefix(StripModelPrefix(m, modelPrefix), "models/")
+			}
+		}
 		targetPath = "/v1/responses"
 		body = patchJSONModelAndStream(body, cleanModel, true, true, stream)
 
 	default:
+		var hasQuestions, hasMessages, hasInput, hasPrompt bool
+		if len(body) > 0 {
+			if cleanModel == "" {
+				fields := gjson.GetManyBytes(body, "model", "questions", "messages", "input", "prompt")
+				if m := strings.TrimSpace(fields[0].String()); m != "" {
+					cleanModel = strings.TrimPrefix(StripModelPrefix(m, modelPrefix), "models/")
+				}
+				hasQuestions, hasMessages, hasInput, hasPrompt = fields[1].Exists(), fields[2].Exists(), fields[3].Exists(), fields[4].Exists()
+			} else {
+				fields := gjson.GetManyBytes(body, "questions", "messages", "input", "prompt")
+				hasQuestions, hasMessages, hasInput, hasPrompt = fields[0].Exists(), fields[1].Exists(), fields[2].Exists(), fields[3].Exists()
+			}
+		}
 		lowerModel := strings.ToLower(cleanModel)
 		switch {
-		case gjson.GetBytes(body, "questions").Exists():
+		case hasQuestions:
 			targetPath = "/v1beta/decisions"
 			body = patchJSONModelAndStream(body, cleanModel, true, false, false)
-		case gjson.GetBytes(body, "messages").Exists():
+		case hasMessages:
 			targetPath = "/v1/chat/completions"
 			body = patchJSONModelAndStream(body, cleanModel, true, true, stream)
-		case gjson.GetBytes(body, "input").Exists() && strings.Contains(lowerModel, "embedding"):
+		case hasInput && strings.Contains(lowerModel, "embedding"):
 			targetPath = "/v1/embeddings"
 			body = patchJSONModelAndStream(body, cleanModel, false, false, false)
-		case gjson.GetBytes(body, "prompt").Exists() && (strings.Contains(lowerModel, "imagen") || strings.Contains(lowerModel, "image")):
+		case hasPrompt && (strings.Contains(lowerModel, "imagen") || strings.Contains(lowerModel, "image")):
 			targetPath = "/v1/images/generations"
 			body = patchJSONModelAndStream(body, cleanModel, false, false, false)
 		default:
@@ -346,7 +384,7 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 	}
 
 	// If no StreamID was supplied (e.g. direct unit test call), collect chunks synchronously.
-	if strings.TrimSpace(req.StreamID) == "" || p.hostCall == nil {
+	if strings.TrimSpace(req.StreamID) == "" || !p.hasHostCall() {
 		defer cancelStream()
 		defer p.syncDegradedAccountIfChanged(req.HostCallbackID, rt, accountID)
 		rec := httptest.NewRecorder()

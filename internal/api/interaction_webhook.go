@@ -11,10 +11,16 @@ import (
 	"time"
 )
 
-// interactionWebhookTimeout 是单次 webhook 投递请求的超时时长
-const interactionWebhookTimeout = 10 * time.Second
-// interactionWebhookWindow 是 webhook 事件投递失败后继续重试的时长
-const interactionWebhookWindow = 24 * time.Hour
+const (
+	// interactionWebhookTimeout 是单次 webhook 投递请求的超时时长
+	interactionWebhookTimeout = 10 * time.Second
+	// interactionWebhookWindow 是 webhook 事件投递失败后继续重试的时长
+	interactionWebhookWindow = 24 * time.Hour
+	// interactionWebhookMaxURIs 是单个交互请求允许配置的 webhook URI 数量上限
+	interactionWebhookMaxURIs = 8
+	// interactionWebhookMaxActive 是并发执行中的异步 webhook 重试投递协程上限
+	interactionWebhookMaxActive = 64
+)
 
 // interactionWebhookConfig 是请求级 webhook 的地址与随事件返回的用户元数据
 type interactionWebhookConfig struct {
@@ -64,10 +70,13 @@ func (s *server) webhookOutboundValidator() outboundValidator {
 	}
 }
 
-// validate 要求请求为后台交互且每个地址均通过管理员白名单与公网 IP 校验
+// validate 要求请求为后台交互、数量不超过上限且每个地址均通过管理员白名单与公网 IP 校验
 func (config interactionWebhookConfig) validate(ctx context.Context, background bool, validator outboundValidator) error {
 	if !background {
 		return fmt.Errorf("webhook_config requires background to be true")
+	}
+	if len(config.URIs) > interactionWebhookMaxURIs {
+		return fmt.Errorf("webhook_config.uris supports at most %d URIs", interactionWebhookMaxURIs)
 	}
 	for _, uri := range config.URIs {
 		if _, _, err := validator.validateURL(ctx, uri); err != nil {
@@ -94,7 +103,24 @@ func (s *server) sendInteractionWebhook(config interactionWebhookConfig, id, sta
 	}
 	body, _ := json.Marshal(event)
 	messageID := newID("msg")
+	seen := make(map[string]struct{}, len(config.URIs))
 	for _, uri := range config.URIs {
+		if _, dup := seen[uri]; dup {
+			continue
+		}
+		seen[uri] = struct{}{}
+		if s != nil && s.webhookSem != nil {
+			select {
+			case s.webhookSem <- struct{}{}:
+				go func(target string) {
+					defer func() { <-s.webhookSem }()
+					s.deliverInteractionWebhook(target, messageID, body)
+				}(uri)
+			default:
+				// 并发投递协程已达上限，放弃新增积压避免协程泄漏
+			}
+			continue
+		}
 		go s.deliverInteractionWebhook(uri, messageID, body)
 	}
 }

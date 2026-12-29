@@ -74,9 +74,10 @@ import (
 )
 
 var (
-	hostAPI    atomic.Pointer[C.cliproxy_host_api]
-	pluginMu   sync.Mutex
-	pluginInst *cpa.Plugin
+	hostAPI        atomic.Pointer[C.cliproxy_host_api]
+	pluginMu       sync.Mutex
+	pluginInst     *cpa.Plugin
+	pluginShutdown bool
 )
 
 type okEnvelope struct {
@@ -87,6 +88,9 @@ type okEnvelope struct {
 func getPlugin() *cpa.Plugin {
 	pluginMu.Lock()
 	defer pluginMu.Unlock()
+	if pluginShutdown {
+		return nil
+	}
 	if pluginInst == nil {
 		pluginInst = cpa.NewPlugin(callHostABI)
 	}
@@ -105,7 +109,14 @@ func cliproxyPluginInit(host *C.cliproxy_host_api, out *C.cliproxy_plugin_api) C
 	}
 	copied := *host
 	hostAPI.Store(&copied)
-	getPlugin().SetHostCall(callHostABI)
+	pluginMu.Lock()
+	pluginShutdown = false
+	if pluginInst == nil {
+		pluginInst = cpa.NewPlugin(callHostABI)
+	}
+	inst := pluginInst
+	pluginMu.Unlock()
+	inst.SetHostCall(callHostABI)
 	C.fill_plugin_api(out)
 	return 0
 }
@@ -150,7 +161,11 @@ func safeHandleMethod(method string, raw []byte) (result any, err error) {
 			err = pluginabi.NewError("plugin_panic", fmt.Sprintf("panic in %s: %v", method, r), 500)
 		}
 	}()
-	return getPlugin().HandleMethod(method, raw)
+	inst := getPlugin()
+	if inst == nil {
+		return nil, pluginabi.NewError("plugin_shutting_down", "plugin is shut down", 503)
+	}
+	return inst.HandleMethod(method, raw)
 }
 
 //export cliproxyPluginFree
@@ -163,6 +178,7 @@ func cliproxyPluginFree(ptr unsafe.Pointer, _ C.size_t) {
 //export cliproxyPluginShutdown
 func cliproxyPluginShutdown() {
 	pluginMu.Lock()
+	pluginShutdown = true
 	inst := pluginInst
 	pluginInst = nil
 	pluginMu.Unlock()

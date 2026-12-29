@@ -3,8 +3,10 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
@@ -673,12 +676,12 @@ func TestRemoteMediaClientCachesByProxyAndLifecycleCancelsBackground(t *testing.
 	}
 	context.AfterFunc(lifecycle, s.closeRemoteMediaClient)
 
-	c1, clean1, err := s.remoteMediaClientForRequest()
+	c1, _, clean1, err := s.remoteMediaClientForRequest()
 	if err != nil {
 		t.Fatalf("first remoteMediaClientForRequest: %v", err)
 	}
 	clean1()
-	c2, clean2, err := s.remoteMediaClientForRequest()
+	c2, _, clean2, err := s.remoteMediaClientForRequest()
 	if err != nil {
 		t.Fatalf("second remoteMediaClientForRequest: %v", err)
 	}
@@ -688,7 +691,7 @@ func TestRemoteMediaClientCachesByProxyAndLifecycleCancelsBackground(t *testing.
 	}
 
 	proxyVal = "socks5h://127.0.0.1:1080"
-	c3, clean3, err := s.remoteMediaClientForRequest()
+	c3, _, clean3, err := s.remoteMediaClientForRequest()
 	if err != nil {
 		t.Fatalf("third remoteMediaClientForRequest: %v", err)
 	}
@@ -726,3 +729,163 @@ func (*stubService) Generate(context.Context, aistudio.GenerateRequest) (<-chan 
 func (*stubService) CountTokens(context.Context, aistudio.TokenCountRequest) (aistudio.TokenCount, error) {
 	return aistudio.TokenCount{}, errors.New("unexpected upstream CountTokens call")
 }
+
+func TestRemoteMediaAllowedMediaHostsPolicy(t *testing.T) {
+	allowVal := "none"
+	s := &server{
+		config: Config{
+			AllowedMediaHosts: func() string { return allowVal },
+		},
+	}
+	if _, _, _, err := s.remoteMediaClientForRequest(); !errors.Is(err, errOutboundBlocked) {
+		t.Fatalf("expected errOutboundBlocked when AllowedMediaHosts=none, got %v", err)
+	}
+	allowVal = "OFF"
+	if _, _, _, err := s.remoteMediaClientForRequest(); !errors.Is(err, errOutboundBlocked) {
+		t.Fatalf("expected errOutboundBlocked when AllowedMediaHosts=OFF, got %v", err)
+	}
+
+	allowVal = "cdn.trusted.example"
+	c1, v1, clean1, err := s.remoteMediaClientForRequest()
+	if err != nil {
+		t.Fatalf("remoteMediaClientForRequest allowlist: %v", err)
+	}
+	clean1()
+	if _, err := downloadRemoteMediaWithValidator(t.Context(), c1, v1, "https://unlisted.example.com/a.png", "image/png"); !errors.Is(err, errOutboundBlocked) {
+		t.Fatalf("expected unlisted host to fail with errOutboundBlocked, got %v", err)
+	}
+	if _, err := v1.validateURLPolicy("https://cdn.trusted.example/img.png"); err != nil {
+		t.Fatalf("expected allowlisted host to pass policy, got %v", err)
+	}
+	// Changing allowlist must invalidate cached client.
+	allowVal = "cdn2.trusted.example"
+	c2, _, clean2, err := s.remoteMediaClientForRequest()
+	if err != nil {
+		t.Fatalf("remoteMediaClientForRequest updated allowlist: %v", err)
+	}
+	clean2()
+	if c1 == c2 {
+		t.Fatalf("expected new *http.Client when AllowedMediaHosts changes")
+	}
+}
+
+func TestMCPSSELimitAndToolPaginationCycle(t *testing.T) {
+	// Oversized SSE event (many data: lines without blank line) must error without unbounded memory growth.
+	chunk := "data: " + strings.Repeat("a", 64*1024) + "\n"
+	oversized := strings.Repeat(chunk, (mcpMaxSSEResponseSize/(64*1024))+4)
+	if _, err := readMCPSSE(strings.NewReader(oversized), "1"); err == nil {
+		t.Fatalf("expected error for oversized MCP SSE stream")
+	}
+
+	// Duplicate pagination cursor must terminate with an error instead of infinite loop.
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "notifications/initialized" || len(req.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == "initialize" {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"tools":[{"name":"echo"}],"nextCursor":"stuck-cursor"}}`))
+	}))
+	defer srv.Close()
+
+	// Exercise actual listMCPTools pagination logic via a local client with an allowlisted httptest proxy/server.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req, _ := http.NewRequestWithContext(r.Context(), r.Method, srv.URL, r.Body)
+		req.Header = r.Header.Clone()
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	s := &server{
+		config: Config{
+			AllowedMCPHosts: func() string { return "http://mcp.cycle.example" },
+			EgressProxy:     func() string { return proxy.URL },
+		},
+	}
+	_, err := s.listMCPTools(t.Context(), aistudio.MCPServer{Name: "cycle", URL: "http://mcp.cycle.example/mcp"})
+	if err == nil || !strings.Contains(err.Error(), "duplicate pagination cursor") {
+		t.Fatalf("expected duplicate pagination cursor error from listMCPTools, got %v", err)
+	}
+	if calls.Load() > 5 {
+		t.Fatalf("expected listMCPTools to stop immediately on duplicate cursor, got %d HTTP calls", calls.Load())
+	}
+}
+
+func TestGeminiCacheTTLCapAndMemoryEviction(t *testing.T) {
+	now := time.Now().UTC()
+	if _, _, err := (geminiCacheRequest{TTL: "87600h"}).expiration(now); err == nil {
+		t.Fatalf("expected error for ttl exceeding max TTL")
+	}
+	if _, _, err := (geminiCacheRequest{ExpireTime: now.Add(30 * 24 * time.Hour).Format(time.RFC3339)}).expiration(now); err == nil {
+		t.Fatalf("expected error for expireTime exceeding max TTL")
+	}
+	if _, ok, err := (geminiCacheRequest{TTL: "24h"}).expiration(now); err != nil || !ok {
+		t.Fatalf("expected valid 24h ttl to succeed, ok=%v err=%v", ok, err)
+	}
+
+	caches := newGeminiCaches()
+	for i := range geminiCacheMaxItems + 5 {
+		caches.add(&geminiCache{
+			name:      fmt.Sprintf("cachedContents/item-%03d", i),
+			model:     "gemini-3.8-flash",
+			created:   now.Add(time.Duration(i) * time.Second),
+			updated:   now,
+			expires:   now.Add(time.Hour),
+			sizeBytes: 1024,
+		})
+	}
+	if got := len(caches.items); got > geminiCacheMaxItems {
+		t.Fatalf("expected at most %d cached items, got %d", geminiCacheMaxItems, got)
+	}
+	if _, ok := caches.get("cachedContents/item-000"); ok {
+		t.Fatalf("expected oldest cache item-000 to be evicted")
+	}
+	if _, ok := caches.get(fmt.Sprintf("cachedContents/item-%03d", geminiCacheMaxItems+4)); !ok {
+		t.Fatalf("expected newest cache item to remain")
+	}
+}
+
+func TestInteractionWebhookMaxURIs(t *testing.T) {
+	uris := make([]string, interactionWebhookMaxURIs+1)
+	for i := range uris {
+		uris[i] = fmt.Sprintf("https://hooks.trusted.example/cb/%d", i)
+	}
+	validator := outboundValidator{
+		kind:             "webhook",
+		configKey:        "allowed_webhook_hosts",
+		allowlist:        ParseOutboundAllowlist("hooks.trusted.example"),
+		requireAllowlist: true,
+		allowRedirects:   false,
+		lookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+	}
+	cfg := interactionWebhookConfig{URIs: uris}
+	if err := cfg.validate(t.Context(), true, validator); err == nil || !strings.Contains(err.Error(), "at most") {
+		t.Fatalf("expected max URIs validation error, got %v", err)
+	}
+}
+

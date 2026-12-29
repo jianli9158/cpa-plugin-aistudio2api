@@ -316,30 +316,36 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 		return exitErr
 	}
 
+	sessions := newCDPSessionPool()
 	var debugPort atomic.Int64
+	var closeOnce sync.Once
+	var closeBrowserErr error
 	closeBrowser := func(pageWS string) error {
-		targetWS := strings.TrimSpace(pageWS)
-		if targetWS == "" {
-			if port := int(debugPort.Load()); port > 0 {
-				targetWS = discoverBrowserWSURL(port)
+		closeOnce.Do(func() {
+			sessions.closeAll()
+			targetWS := strings.TrimSpace(pageWS)
+			if targetWS == "" {
+				if port := int(debugPort.Load()); port > 0 {
+					targetWS = discoverBrowserWSURL(port)
+				}
 			}
-		}
-		if targetWS != "" {
-			closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = cdpCloseBrowser(closeCtx, targetWS)
-			closeCancel()
-		}
-		if !exited.Load() && cmd.Process != nil {
-			if runtime.GOOS == "windows" {
-				_ = exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+			if targetWS != "" {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = cdpCloseBrowser(closeCtx, targetWS)
+				closeCancel()
 			}
-			_ = cmd.Process.Kill()
-		}
-		select {
-		case <-waitDone:
-		case <-time.After(3 * time.Second):
-		}
-		return nil
+			if !exited.Load() && cmd.Process != nil {
+				if runtime.GOOS == "windows" {
+					_ = exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+				}
+				_ = cmd.Process.Kill()
+			}
+			select {
+			case <-waitDone:
+			case <-time.After(3 * time.Second):
+			}
+		})
+		return closeBrowserErr
 	}
 	defer func() {
 		_ = closeBrowser("")
@@ -387,16 +393,19 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 			detached = true
 		}
 
+		activeWS := make(map[string]struct{}, len(targets))
 		var aiStudioTarget *cdpPageTarget
 		for i := range targets {
 			t := &targets[i]
 			if t.Type == "page" && t.WebSocketDebuggerURL != "" {
-				ensureStealthOnTarget(loginCtx, t.WebSocketDebuggerURL)
+				activeWS[t.WebSocketDebuggerURL] = struct{}{}
+				sessions.ensureStealth(loginCtx, t.WebSocketDebuggerURL)
 				if strings.HasPrefix(t.URL, aiStudioBasePrefix) {
 					aiStudioTarget = t
 				}
 			}
 		}
+		sessions.prune(activeWS)
 		if aiStudioTarget == nil {
 			promptReadySince = time.Time{}
 			select {
@@ -409,7 +418,7 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 		activePageWS = aiStudioTarget.WebSocketDebuggerURL
 
 		// 阶段 2：检查 AI Studio 提示词输入框是否已就绪（无条款/引导弹窗遮挡）并读取 GenerateAccessToken 状态
-		state, info, err := inspectAIStudioPage(loginCtx, activePageWS)
+		state, info, err := sessions.inspectAIStudioPage(loginCtx, activePageWS)
 		if err == nil && len(state.Cookies) > 0 && info.HasPrompt {
 			if promptReadySince.IsZero() {
 				promptReadySince = time.Now()
@@ -432,10 +441,10 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 					verifiedEmail = email
 					if info.AccessTokenStatus == http.StatusUnauthorized {
 						// 阶段 3：与原版一致，新账号未授权 Google Drive 时自动跳转 /library 点击 Allow Drive access 并完成 OAuth 授权弹窗
-						if authErr := authorizeDriveOverCDP(loginCtx, httpClient, port, activePageWS, verifiedEmail, &exited, detached); authErr != nil {
+						if authErr := authorizeDriveOverCDP(loginCtx, sessions, httpClient, port, activePageWS, verifiedEmail, &exited, detached); authErr != nil {
 							driveError = authErr.Error()
 						}
-						if refreshedState, _, refreshErr := inspectAIStudioPage(loginCtx, activePageWS); refreshErr == nil && len(refreshedState.Cookies) > 0 {
+						if refreshedState, _, refreshErr := sessions.inspectAIStudioPage(loginCtx, activePageWS); refreshErr == nil && len(refreshedState.Cookies) > 0 {
 							state = refreshedState
 						}
 					}
@@ -613,18 +622,157 @@ type cdpPageInspection struct {
 	Href              string        `json:"href"`
 }
 
-func inspectAIStudioPage(ctx context.Context, pageWS string) (StorageState, cdpPageInspection, error) {
+type cdpTargetSession struct {
+	mu        sync.Mutex
+	wsURL     string
+	conn      *websocket.Conn
+	nextID    int
+	stealthed bool
+}
+
+type cdpSessionPool struct {
+	mu       sync.Mutex
+	sessions map[string]*cdpTargetSession
+}
+
+func newCDPSessionPool() *cdpSessionPool {
+	return &cdpSessionPool{sessions: make(map[string]*cdpTargetSession)}
+}
+
+func (p *cdpSessionPool) get(wsURL string) *cdpTargetSession {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if s, ok := p.sessions[wsURL]; ok {
+		return s
+	}
+	s := &cdpTargetSession{wsURL: wsURL}
+	p.sessions[wsURL] = s
+	return s
+}
+
+func (p *cdpSessionPool) prune(activeWS map[string]struct{}) {
+	p.mu.Lock()
+	var stale []*cdpTargetSession
+	for wsURL, s := range p.sessions {
+		if _, ok := activeWS[wsURL]; !ok {
+			delete(p.sessions, wsURL)
+			stale = append(stale, s)
+		}
+	}
+	p.mu.Unlock()
+	for _, s := range stale {
+		s.close()
+	}
+}
+
+func (p *cdpSessionPool) closeAll() {
+	p.mu.Lock()
+	all := make([]*cdpTargetSession, 0, len(p.sessions))
+	for wsURL, s := range p.sessions {
+		delete(p.sessions, wsURL)
+		all = append(all, s)
+	}
+	p.mu.Unlock()
+	for _, s := range all {
+		s.close()
+	}
+}
+
+func (s *cdpTargetSession) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn != nil {
+		_ = s.conn.Close()
+		s.conn = nil
+	}
+	s.stealthed = false
+}
+
+func (s *cdpTargetSession) dialLocked(ctx context.Context) error {
+	if s.conn != nil {
+		return nil
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: 2 * time.Second}
+	conn, _, err := dialer.DialContext(ctx, s.wsURL, nil)
+	if err != nil {
+		return err
+	}
+	s.conn = conn
+	s.stealthed = false
+	return nil
+}
+
+func (s *cdpTargetSession) callLocked(ctx context.Context, method string, params any, result any) error {
+	reused := s.conn != nil
+	if err := s.dialLocked(ctx); err != nil {
+		return err
+	}
+	s.nextID++
+	err := cdpCall(ctx, s.conn, s.nextID, method, params, result)
+	if err != nil {
+		_ = s.conn.Close()
+		s.conn = nil
+		s.stealthed = false
+		if reused && ctx.Err() == nil {
+			if dialErr := s.dialLocked(ctx); dialErr != nil {
+				return err
+			}
+			s.nextID++
+			if retryErr := cdpCall(ctx, s.conn, s.nextID, method, params, result); retryErr != nil {
+				_ = s.conn.Close()
+				s.conn = nil
+				s.stealthed = false
+				return retryErr
+			}
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *cdpTargetSession) call(ctx context.Context, method string, params any, result any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.callLocked(ctx, method, params, result)
+}
+
+func (p *cdpSessionPool) ensureStealth(ctx context.Context, pageWS string) {
+	if pageWS == "" {
+		return
+	}
+	s := p.get(pageWS)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn != nil && s.stealthed {
+		return
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := s.dialLocked(callCtx); err != nil {
+		return
+	}
+	var out map[string]any
+	if err := s.callLocked(callCtx, "Page.enable", map[string]any{}, &out); err != nil {
+		return
+	}
+	if err := s.callLocked(callCtx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+		"source": stealthInitScript,
+	}, &out); err != nil {
+		return
+	}
+	_ = s.callLocked(callCtx, "Runtime.evaluate", map[string]any{
+		"expression": stealthInitScript,
+	}, &out)
+	s.stealthed = true
+}
+
+func (p *cdpSessionPool) inspectAIStudioPage(ctx context.Context, pageWS string) (StorageState, cdpPageInspection, error) {
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-
-	dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
-	conn, _, err := dialer.DialContext(callCtx, pageWS, nil)
-	if err != nil {
-		return StorageState{}, cdpPageInspection{}, err
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(callCtx, func() { _ = conn.Close() })
-	defer stop()
+	s := p.get(pageWS)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	var rawCookies struct {
 		Cookies []struct {
@@ -639,7 +787,7 @@ func inspectAIStudioPage(ctx context.Context, pageWS string) (StorageState, cdpP
 			PartitionKey any     `json:"partitionKey"`
 		} `json:"cookies"`
 	}
-	if err := cdpCall(callCtx, conn, 1, "Network.getAllCookies", map[string]any{}, &rawCookies); err != nil {
+	if err := s.callLocked(callCtx, "Network.getAllCookies", map[string]any{}, &rawCookies); err != nil {
 		return StorageState{}, cdpPageInspection{}, err
 	}
 
@@ -704,13 +852,15 @@ func inspectAIStudioPage(ctx context.Context, pageWS string) (StorageState, cdpP
 			Value string `json:"value"`
 		} `json:"result"`
 	}
-	var stealthOut map[string]any
-	_ = cdpCall(callCtx, conn, 2, "Runtime.evaluate", map[string]any{
-		"expression": stealthInitScript,
-	}, &stealthOut)
+	if !s.stealthed {
+		var stealthOut map[string]any
+		_ = s.callLocked(callCtx, "Runtime.evaluate", map[string]any{
+			"expression": stealthInitScript,
+		}, &stealthOut)
+	}
 
 	var info cdpPageInspection
-	if err := cdpCall(callCtx, conn, 3, "Runtime.evaluate", map[string]any{
+	if err := s.callLocked(callCtx, "Runtime.evaluate", map[string]any{
 		"expression":    pageInspectExpression,
 		"returnByValue": true,
 	}, &evalResp); err == nil && evalResp.Result.Value != "" {
@@ -859,8 +1009,10 @@ func (d *NativeLoginDriver) Verify(ctx context.Context, request AccountVerifyReq
 		return exitErr
 	}
 
+	verifySessions := newCDPSessionPool()
 	var debugPort atomic.Int64
 	defer func() {
+		verifySessions.closeAll()
 		if port := int(debugPort.Load()); port > 0 {
 			if targetWS := discoverBrowserWSURL(port); targetWS != "" {
 				closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -914,11 +1066,11 @@ func (d *NativeLoginDriver) Verify(ctx context.Context, request AccountVerifyReq
 		}
 	}
 
-	if err := cdpInstallVerifyState(verifyCtx, mainPageWS, request.StorageState); err != nil {
+	if err := verifySessions.installVerifyState(verifyCtx, mainPageWS, request.StorageState); err != nil {
 		return true, fmt.Errorf("注入账户验证 Cookie 失败: %w", err)
 	}
 	verifyURL := camoufoxnative.VerificationURLForAuthUser(request.AuthUser)
-	if err := cdpNavigate(verifyCtx, mainPageWS, verifyURL); err != nil {
+	if err := verifySessions.navigate(verifyCtx, mainPageWS, verifyURL); err != nil {
 		return true, fmt.Errorf("打开账户验证页失败: %w", err)
 	}
 
@@ -983,7 +1135,7 @@ func (d *NativeLoginDriver) Verify(ctx context.Context, request AccountVerifyReq
 		due := time.Since(lastCheck) >= pollInterval
 		if request.CheckVerification != nil && (leftVerify || due) {
 			var latest StorageState
-			if captured, _, capErr := inspectAIStudioPage(verifyCtx, page.WebSocketDebuggerURL); capErr == nil {
+			if captured, _, capErr := verifySessions.inspectAIStudioPage(verifyCtx, page.WebSocketDebuggerURL); capErr == nil {
 				latest = captured
 			}
 			if request.OnVerifyStep != nil {
@@ -1030,22 +1182,24 @@ func isChromeVerifyURL(raw string) bool {
 	return cleanPath == "/verify-account" || strings.HasSuffix(cleanPath, "/verify-account")
 }
 
-func cdpInstallVerifyState(ctx context.Context, pageWS string, state StorageState) error {
+func (p *cdpSessionPool) installVerifyState(ctx context.Context, pageWS string, state StorageState) error {
 	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
-	conn, _, err := dialer.DialContext(callCtx, pageWS, nil)
-	if err != nil {
+	s := p.get(pageWS)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.dialLocked(callCtx); err != nil {
 		return err
 	}
-	defer conn.Close()
 
 	var out map[string]any
-	_ = cdpCall(callCtx, conn, 1, "Page.enable", map[string]any{}, &out)
-	_ = cdpCall(callCtx, conn, 2, "Network.enable", map[string]any{}, &out)
-	_ = cdpCall(callCtx, conn, 3, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+	_ = s.callLocked(callCtx, "Page.enable", map[string]any{}, &out)
+	_ = s.callLocked(callCtx, "Network.enable", map[string]any{}, &out)
+	if err := s.callLocked(callCtx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		"source": stealthInitScript,
-	}, &out)
+	}, &out); err == nil {
+		s.stealthed = true
+	}
 
 	// 恢复各 origin 的 localStorage
 	values := make(map[string]map[string]string, len(state.Origins))
@@ -1062,7 +1216,7 @@ func cdpInstallVerifyState(ctx context.Context, pageWS string, state StorageStat
 	if len(values) > 0 {
 		if encoded, mErr := json.Marshal(values); mErr == nil {
 			lsScript := fmt.Sprintf(`(() => { try { const all = %s; const cur = all[location.origin]; if (!cur) return; for (const [k, v] of Object.entries(cur)) { if (localStorage.getItem(k) === null) localStorage.setItem(k, v); } } catch {} })();`, encoded)
-			_ = cdpCall(callCtx, conn, 4, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+			_ = s.callLocked(callCtx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 				"source": lsScript,
 			}, &out)
 		}
@@ -1101,7 +1255,7 @@ func cdpInstallVerifyState(ctx context.Context, pageWS string, state StorageStat
 		cookies = append(cookies, c)
 	}
 	if len(cookies) > 0 {
-		if err := cdpCall(callCtx, conn, 5, "Network.setCookies", map[string]any{"cookies": cookies}, &out); err != nil {
+		if err := s.callLocked(callCtx, "Network.setCookies", map[string]any{"cookies": cookies}, &out); err != nil {
 			return err
 		}
 	}
@@ -1166,27 +1320,6 @@ const stealthInitScript = `(() => {
   } catch {}
 })();`
 
-func ensureStealthOnTarget(ctx context.Context, pageWS string) {
-	if pageWS == "" {
-		return
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	dialer := websocket.Dialer{HandshakeTimeout: 1 * time.Second}
-	conn, _, err := dialer.DialContext(callCtx, pageWS, nil)
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-	var out map[string]any
-	_ = cdpCall(callCtx, conn, 1, "Page.enable", map[string]any{}, &out)
-	_ = cdpCall(callCtx, conn, 2, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
-		"source": stealthInitScript,
-	}, &out)
-	_ = cdpCall(callCtx, conn, 3, "Runtime.evaluate", map[string]any{
-		"expression": stealthInitScript,
-	}, &out)
-}
 
 const driveAccessButtonExpr = `(() => {
   const visible = el => {
@@ -1221,6 +1354,7 @@ const driveApproveButtonExpr = `(() => {
 
 func authorizeDriveOverCDP(
 	ctx context.Context,
+	sessions *cdpSessionPool,
 	httpClient *http.Client,
 	debugPort int,
 	mainPageWS string,
@@ -1240,7 +1374,7 @@ func authorizeDriveOverCDP(
 		knownIDs[t.ID] = struct{}{}
 	}
 
-	if err := cdpNavigate(driveCtx, mainPageWS, aiStudioOriginURL+"/library"); err != nil {
+	if err := sessions.navigate(driveCtx, mainPageWS, aiStudioOriginURL+"/library"); err != nil {
 		return fmt.Errorf("导航至 /library 授权 Drive: %w", err)
 	}
 
@@ -1256,7 +1390,7 @@ func authorizeDriveOverCDP(
 			}
 			detached = true
 		}
-		_ = cdpClickElement(driveCtx, mainPageWS, driveAccessButtonExpr)
+		_ = sessions.clickElement(driveCtx, mainPageWS, driveAccessButtonExpr)
 
 		waitPopupDeadline := time.Now().Add(4 * time.Second)
 		for time.Now().Before(waitPopupDeadline) {
@@ -1265,7 +1399,7 @@ func authorizeDriveOverCDP(
 				for i := range targets {
 					t := &targets[i]
 					if t.Type == "page" && t.WebSocketDebuggerURL != "" {
-						ensureStealthOnTarget(driveCtx, t.WebSocketDebuggerURL)
+						sessions.ensureStealth(driveCtx, t.WebSocketDebuggerURL)
 						if _, known := knownIDs[t.ID]; !known {
 							popupTarget = t
 							break
@@ -1325,17 +1459,17 @@ func authorizeDriveOverCDP(
 			break
 		}
 		if currentPopup.WebSocketDebuggerURL != "" {
-			ensureStealthOnTarget(driveCtx, currentPopup.WebSocketDebuggerURL)
-			step, _ := cdpEvalString(driveCtx, currentPopup.WebSocketDebuggerURL, fmt.Sprintf(
+			sessions.ensureStealth(driveCtx, currentPopup.WebSocketDebuggerURL)
+			step, _ := sessions.evalString(driveCtx, currentPopup.WebSocketDebuggerURL, fmt.Sprintf(
 				`(() => (%s) ? 'approve' : (%s) ? 'account' : '')()`,
 				driveApproveButtonExpr,
 				accountSelectExpr,
 			))
 			switch step {
 			case "approve":
-				_ = cdpClickElement(driveCtx, currentPopup.WebSocketDebuggerURL, driveApproveButtonExpr)
+				_ = sessions.clickElement(driveCtx, currentPopup.WebSocketDebuggerURL, driveApproveButtonExpr)
 			case "account":
-				_ = cdpClickElement(driveCtx, currentPopup.WebSocketDebuggerURL, accountSelectExpr)
+				_ = sessions.clickElement(driveCtx, currentPopup.WebSocketDebuggerURL, accountSelectExpr)
 			}
 		}
 		select {
@@ -1346,13 +1480,13 @@ func authorizeDriveOverCDP(
 	}
 
 	// 切回 /prompts/new_chat 并确认 GenerateAccessToken 返回 200
-	_, _ = cdpEvalString(driveCtx, mainPageWS, `(() => { window.__aistudio_access_token_status = 0; try { performance.clearResourceTimings(); } catch {} return 'ok'; })()`)
-	if err := cdpNavigate(driveCtx, mainPageWS, aiStudioOriginURL+"/prompts/new_chat"); err != nil {
+	_, _ = sessions.evalString(driveCtx, mainPageWS, `(() => { window.__aistudio_access_token_status = 0; try { performance.clearResourceTimings(); } catch {} return 'ok'; })()`)
+	if err := sessions.navigate(driveCtx, mainPageWS, aiStudioOriginURL+"/prompts/new_chat"); err != nil {
 		return err
 	}
 	verifyDeadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(verifyDeadline) {
-		if _, info, err := inspectAIStudioPage(driveCtx, mainPageWS); err == nil {
+		if _, info, err := sessions.inspectAIStudioPage(driveCtx, mainPageWS); err == nil {
 			if info.AccessTokenStatus == http.StatusOK {
 				return nil
 			}
@@ -1366,34 +1500,22 @@ func authorizeDriveOverCDP(
 	return nil
 }
 
-func cdpNavigate(ctx context.Context, pageWS string, targetURL string) error {
+func (p *cdpSessionPool) navigate(ctx context.Context, pageWS string, targetURL string) error {
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	dialer := websocket.Dialer{HandshakeTimeout: 2 * time.Second}
-	conn, _, err := dialer.DialContext(callCtx, pageWS, nil)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
 	var out map[string]any
-	return cdpCall(callCtx, conn, 10, "Page.navigate", map[string]any{"url": targetURL}, &out)
+	return p.get(pageWS).call(callCtx, "Page.navigate", map[string]any{"url": targetURL}, &out)
 }
 
-func cdpEvalString(ctx context.Context, pageWS string, expression string) (string, error) {
+func (p *cdpSessionPool) evalString(ctx context.Context, pageWS string, expression string) (string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	dialer := websocket.Dialer{HandshakeTimeout: 2 * time.Second}
-	conn, _, err := dialer.DialContext(callCtx, pageWS, nil)
-	if err != nil {
-		return "", err
-	}
-	defer conn.Close()
 	var evalResp struct {
 		Result struct {
 			Value string `json:"value"`
 		} `json:"result"`
 	}
-	if err := cdpCall(callCtx, conn, 11, "Runtime.evaluate", map[string]any{
+	if err := p.get(pageWS).call(callCtx, "Runtime.evaluate", map[string]any{
 		"expression":    expression,
 		"returnByValue": true,
 	}, &evalResp); err != nil {
@@ -1402,7 +1524,7 @@ func cdpEvalString(ctx context.Context, pageWS string, expression string) (strin
 	return evalResp.Result.Value, nil
 }
 
-func cdpClickElement(ctx context.Context, pageWS string, elementExpr string) error {
+func (p *cdpSessionPool) clickElement(ctx context.Context, pageWS string, elementExpr string) error {
 	coordExpr := fmt.Sprintf(`(() => {
   const el = %s;
   if (!el) return '';
@@ -1411,7 +1533,7 @@ func cdpClickElement(ctx context.Context, pageWS string, elementExpr string) err
   if (box.width <= 0 || box.height <= 0) return '';
   return JSON.stringify([box.left + box.width / 2, box.top + box.height / 2]);
 })()`, elementExpr)
-	encoded, err := cdpEvalString(ctx, pageWS, coordExpr)
+	encoded, err := p.evalString(ctx, pageWS, coordExpr)
 	if err != nil || encoded == "" {
 		return errors.New("element not visible")
 	}
@@ -1423,26 +1545,23 @@ func cdpClickElement(ctx context.Context, pageWS string, elementExpr string) err
 
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	dialer := websocket.Dialer{HandshakeTimeout: 2 * time.Second}
-	conn, _, err := dialer.DialContext(callCtx, pageWS, nil)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
+	s := p.get(pageWS)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out map[string]any
-	_ = cdpCall(callCtx, conn, 20, "Input.dispatchMouseEvent", map[string]any{
+	_ = s.callLocked(callCtx, "Input.dispatchMouseEvent", map[string]any{
 		"type": "mouseMoved",
 		"x":    x,
 		"y":    y,
 	}, &out)
-	_ = cdpCall(callCtx, conn, 21, "Input.dispatchMouseEvent", map[string]any{
+	_ = s.callLocked(callCtx, "Input.dispatchMouseEvent", map[string]any{
 		"type":       "mousePressed",
 		"x":          x,
 		"y":          y,
 		"button":     "left",
 		"clickCount": 1,
 	}, &out)
-	return cdpCall(callCtx, conn, 22, "Input.dispatchMouseEvent", map[string]any{
+	return s.callLocked(callCtx, "Input.dispatchMouseEvent", map[string]any{
 		"type":       "mouseReleased",
 		"x":          x,
 		"y":          y,
@@ -1455,9 +1574,18 @@ func cdpCall(ctx context.Context, conn *websocket.Conn, id int, method string, p
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetWriteDeadline(deadline)
 		_ = conn.SetReadDeadline(deadline)
+		defer func() {
+			_ = conn.SetWriteDeadline(time.Time{})
+			_ = conn.SetReadDeadline(time.Time{})
+		}()
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+	stopCalled := false
+	defer func() {
+		if !stopCalled {
+			stop()
+		}
+	}()
 	msg := map[string]any{
 		"id":     id,
 		"method": method,
@@ -1490,6 +1618,10 @@ func cdpCall(ctx context.Context, conn *websocket.Conn, id int, method string, p
 		}
 		if resp.Error != nil {
 			return errors.New(resp.Error.Message)
+		}
+		stopCalled = true
+		if !stop() && ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if result != nil && len(resp.Result) > 0 {
 			return json.Unmarshal(resp.Result, result)

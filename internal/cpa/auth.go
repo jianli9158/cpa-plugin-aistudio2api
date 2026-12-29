@@ -371,6 +371,7 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 		CreatedAt:       time.Now(),
 		InitialAccounts: initial,
 		Provider:        ProviderID,
+		Browser:         activeBrowser,
 	}
 	now := time.Now()
 	p.loginStateMu.Lock()
@@ -464,15 +465,24 @@ func (p *Plugin) handleAuthLoginPoll(raw []byte) (any, error) {
 	session, exists := p.loginStates[stateKey]
 	var doneAccount *api.AdminAccount
 	var doneErr string
+	var browser string
 	var initial map[string]struct{}
 	if exists && session != nil {
 		initial = session.InitialAccounts
+		browser = session.Browser
 		if session.Done {
 			doneAccount = session.Account
 			doneErr = session.ErrorMessage
 		}
 	}
 	p.loginStateMu.Unlock()
+
+	if !exists || session == nil {
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: "Login session expired or unknown; please start a new login.",
+		}, nil
+	}
 
 	if doneAccount != nil {
 		if authData, err := p.buildAuthDataForAccount(rt, *doneAccount); err == nil {
@@ -522,9 +532,16 @@ func (p *Plugin) handleAuthLoginPoll(raw []byte) (any, error) {
 		}, nil
 	}
 
+	pendingMsg := "Waiting for Google AI Studio login in the local isolated browser window..."
+	switch browser {
+	case aistudio.LoginBrowserCamoufox:
+		pendingMsg = "Waiting for Google AI Studio login in the local Camoufox isolated window..."
+	case aistudio.LoginBrowserChrome:
+		pendingMsg = "Waiting for Google AI Studio login in the local Chrome isolated window..."
+	}
 	return pluginapi.AuthLoginPollResponse{
 		Status:  "pending",
-		Message: "Waiting for Google AI Studio login in the local Chrome Incognito window...",
+		Message: pendingMsg,
 	}, nil
 }
 

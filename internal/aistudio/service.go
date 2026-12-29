@@ -46,7 +46,9 @@ type PooledService struct {
 	// options 为运行时热替换的原子请求行为快照
 	options atomic.Pointer[RequestOptions]
 	// MaxRegenerations 设置异常结束、流中断或流尾 5xx 时的重新生成次数上限，nil 时使用 DefaultMaxRegenerations
+	// 运行期热更新请使用 SetMaxRegenerations / EffectiveMaxRegenerations 避免并发读写竞争
 	MaxRegenerations *int
+	maxRegenerations atomic.Pointer[int]
 	// omniVideos 记录本进程中尚无结果文件的 Omni 视频任务：值为 nil 时仍在生成，为 error 时生成失败
 	omniVideos sync.Map
 	// inlineMediaMu 保护 inlineMediaUses
@@ -72,6 +74,20 @@ func (s *PooledService) requestOptions() RequestOptions {
 		return *opts
 	}
 	return RequestOptions{}
+}
+
+// SetMaxRegenerations 原子更新后续请求的重新生成次数上限
+func (s *PooledService) SetMaxRegenerations(limit int) {
+	v := limit
+	s.maxRegenerations.Store(&v)
+}
+
+// EffectiveMaxRegenerations 返回当前生效的重新生成次数上限指针（nil 表示未配置，使用默认值）
+func (s *PooledService) EffectiveMaxRegenerations() *int {
+	if p := s.maxRegenerations.Load(); p != nil {
+		return p
+	}
+	return s.MaxRegenerations
 }
 
 // ClearHiddenModels 从内存目录与磁盘目录缓存中移除全部官网隐藏模型，返回发生变化的账户数
@@ -1082,7 +1098,7 @@ func (s *PooledService) Generate(ctx context.Context, request GenerateRequest) (
 		return nil, fmt.Errorf("%w: 请求没有系统提示或对话内容", ErrInvalidArgument)
 	}
 	if request.MaxRegenerations == nil {
-		request.MaxRegenerations = s.MaxRegenerations
+		request.MaxRegenerations = s.EffectiveMaxRegenerations()
 	}
 	request.restoreModelTurns = !opts.StripThoughtSignatures
 	request.continuationStep = opts.ContinuationStep

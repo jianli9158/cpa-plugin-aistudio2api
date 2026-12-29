@@ -403,7 +403,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		var body struct {
 			AccountID string  `json:"account_id"`
 			Note      *string `json:"note,omitempty"`
-			Enabled   bool    `json:"enabled"`
+			Enabled   *bool   `json:"enabled,omitempty"`
 			Proxy     *string `json:"proxy,omitempty"`
 			Locale    string  `json:"locale"`
 			Timezone  string  `json:"timezone"`
@@ -415,11 +415,13 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		timezone := strings.TrimSpace(body.Timezone)
 		existingProxy := ""
 		existingNote := ""
+		existingEnabled := true
 		if existing, err := rt.Admin.Accounts(ctx); err == nil {
 			for _, acc := range existing {
 				if strings.EqualFold(acc.ID, body.AccountID) {
 					existingProxy = acc.Proxy
 					existingNote = acc.Note
+					existingEnabled = acc.Enabled
 					if locale == "" {
 						locale = acc.Locale
 					}
@@ -440,11 +442,15 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		if body.Note != nil {
 			note = strings.TrimSpace(*body.Note)
 		}
+		enabled := existingEnabled
+		if body.Enabled != nil {
+			enabled = *body.Enabled
+		}
 		resolvedProxy, _ := resolveUpdatedProxy(body.Proxy, existingProxy)
 		updated, err := rt.Admin.UpdateAccount(ctx, body.AccountID, api.AccountInput{
 			Label:    body.AccountID,
 			Note:     note,
-			Enabled:  body.Enabled,
+			Enabled:  enabled,
 			Proxy:    resolvedProxy,
 			Locale:   locale,
 			Timezone: timezone,

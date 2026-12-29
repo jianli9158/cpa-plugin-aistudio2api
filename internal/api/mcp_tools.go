@@ -283,17 +283,43 @@ func (c *mcpClient) call(ctx context.Context, method string, params any) (json.R
 	return msg.Result, sessionID, nil
 }
 
+const (
+	mcpMaxSSEResponseSize = mcpMaxJSONResponseSize
+	mcpMaxToolListPages   = 100
+)
+
+type limitedByteReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func (l *limitedByteReader) Read(p []byte) (int, error) {
+	n, err := l.r.Read(p)
+	l.read += int64(n)
+	if l.read > l.limit {
+		return n, fmt.Errorf("mcp sse response exceeds %d bytes", l.limit)
+	}
+	return n, err
+}
+
 // readMCPSSE 从 MCP Streamable HTTP 的 SSE 流中读取与 wantID 对应的 JSON-RPC 响应
 func readMCPSSE(r io.Reader, wantID string) (mcpRPCResponse, error) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64<<10), 16<<20)
+	limited := &limitedByteReader{
+		r:     io.LimitReader(r, mcpMaxSSEResponseSize+1),
+		limit: mcpMaxSSEResponseSize,
+	}
+	scanner := bufio.NewScanner(limited)
+	scanner.Buffer(make([]byte, 0, 64<<10), mcpMaxSSEResponseSize)
 	var dataLines [][]byte
+	var eventBytes int64
 	flush := func() (mcpRPCResponse, bool, error) {
 		if len(dataLines) == 0 {
 			return mcpRPCResponse{}, false, nil
 		}
 		payload := bytes.Join(dataLines, []byte("\n"))
 		dataLines = dataLines[:0]
+		eventBytes = 0
 		var msg mcpRPCResponse
 		if err := json.Unmarshal(payload, &msg); err != nil {
 			return mcpRPCResponse{}, false, nil
@@ -312,7 +338,12 @@ func readMCPSSE(r io.Reader, wantID string) (mcpRPCResponse, error) {
 			continue
 		}
 		if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			dataLines = append(dataLines, bytes.Clone(bytes.TrimPrefix(value, []byte(" "))))
+			chunk := bytes.TrimPrefix(value, []byte(" "))
+			eventBytes += int64(len(chunk)) + 1
+			if eventBytes > mcpMaxSSEResponseSize {
+				return mcpRPCResponse{}, fmt.Errorf("mcp sse event exceeds %d bytes", mcpMaxSSEResponseSize)
+			}
+			dataLines = append(dataLines, bytes.Clone(chunk))
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -390,7 +421,11 @@ func (s *server) listMCPTools(ctx context.Context, server aistudio.MCPServer) ([
 	defer session.close()
 	var tools []*mcpTool
 	cursor := ""
-	for {
+	seenCursors := make(map[string]struct{})
+	for pageNum := 0; ; pageNum++ {
+		if pageNum >= mcpMaxToolListPages {
+			return nil, fmt.Errorf("mcp server %q tools/list: pagination exceeded %d pages", server.Name, mcpMaxToolListPages)
+		}
 		var params any
 		if cursor != "" {
 			params = map[string]any{"cursor": cursor}
@@ -410,6 +445,10 @@ func (s *server) listMCPTools(ctx context.Context, server aistudio.MCPServer) ([
 		if page.NextCursor == "" {
 			break
 		}
+		if _, dup := seenCursors[page.NextCursor]; dup {
+			return nil, fmt.Errorf("mcp server %q tools/list: duplicate pagination cursor %q", server.Name, page.NextCursor)
+		}
+		seenCursors[page.NextCursor] = struct{}{}
 		cursor = page.NextCursor
 	}
 	return tools, nil

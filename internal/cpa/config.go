@@ -29,7 +29,7 @@ func expandTildePath(raw string) string {
 
 const (
 	PluginID      = "aistudio2api"
-	PluginVersion = "1.3.8"
+	PluginVersion = "1.3.9"
 	ProviderID    = "aistudio2api"
 )
 
@@ -91,6 +91,7 @@ type PluginConfig struct {
 	ModelPrefix            string        `json:"model_prefix" yaml:"model_prefix"`
 	AllowedMCPHosts        string        `json:"allowed_mcp_hosts" yaml:"allowed_mcp_hosts"`
 	AllowedWebhookHosts    string        `json:"allowed_webhook_hosts" yaml:"allowed_webhook_hosts"`
+	AllowedMediaHosts      string        `json:"allowed_media_hosts" yaml:"allowed_media_hosts"`
 	Options                *PluginConfig `json:"options,omitempty" yaml:"options,omitempty"`
 }
 
@@ -271,6 +272,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 			if pcfg.AllowedWebhookHosts == "" {
 				pcfg.AllowedWebhookHosts = opt.AllowedWebhookHosts
 			}
+			if pcfg.AllowedMediaHosts == "" {
+				pcfg.AllowedMediaHosts = opt.AllowedMediaHosts
+			}
 		}
 	}
 
@@ -292,6 +296,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 			dataDir = filepath.Join(home, ".aistudio2api")
 		}
 	}
+	pcfg.DataDir = dataDir
 	accountsDir := strings.TrimSpace(pcfg.AccountsDir)
 	if accountsDir == "" {
 		accountsDir = strings.TrimSpace(os.Getenv("AISTUDIO_AUTH_STATES"))
@@ -514,6 +519,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 	cfg.MediaOutput = config.MediaOutputInline
 	cfg.AllowedMCPHosts = strings.TrimSpace(pcfg.AllowedMCPHosts)
 	cfg.AllowedWebhookHosts = strings.TrimSpace(pcfg.AllowedWebhookHosts)
+	cfg.AllowedMediaHosts = strings.TrimSpace(pcfg.AllowedMediaHosts)
 
 	pcfg.ModelPrefix = strings.TrimSpace(pcfg.ModelPrefix)
 	return pcfg, cfg, nil

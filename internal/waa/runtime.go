@@ -92,6 +92,9 @@ type Runtime struct {
 	lastProofAsync atomic.Bool
 	// pendingResults 记录已发出尚未结算回调的 snapshot 数量，非零时 TakeMetrics 须经事件循环排队
 	pendingResults atomic.Int32
+	// hasShutdown 与 interruptCX 供跨 goroutine 的 Close / 超时中断安全读取
+	hasShutdown atomic.Bool
+	interruptCX atomic.Pointer[mozjs.Context]
 	// operationMu 串行化同一 VM 上的取 proof 与刷新 snapshot 操作
 	operationMu sync.Mutex
 	pointer     *Pointer
@@ -599,6 +602,7 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 		pointer = NewPointer()
 	}
 	runtime := &Runtime{loop: loop, results: make(map[float64]func(string)), pointer: pointer, rhythm: options.Rhythm}
+	runtime.interruptCX.Store(shard.cx)
 	ready := make(chan error, 1)
 	var readyOnce sync.Once
 	complete := func(err error) { readyOnce.Do(func() { ready <- err }) }
@@ -620,6 +624,7 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 		loop.cleanup = runtime.cleanupOnThread
 		state.activateVM()
 		if err := runtime.start(options, sourceName, prelude, complete); err != nil {
+			state.release(err)
 			complete(err)
 		}
 	}) {
@@ -654,8 +659,8 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 		select {
 		case <-loop.exited:
 		case <-time.After(time.Second):
-			if runtime.agent != nil && runtime.agent.cx != nil {
-				runtime.agent.cx.InterruptVM(loop.vmID)
+			if cx := runtime.interruptCX.Load(); cx != nil {
+				cx.InterruptVM(loop.vmID)
 			}
 			<-loop.exited
 		}
@@ -710,11 +715,13 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 	cx.ReleaseValue(value)
 	object, err := handleOf(cx.Get(top.global, options.Challenge.GlobalName))
 	if err != nil {
+		state.release(err)
 		return errors.New("WAA 解释器未定义全局对象")
 	}
 	defer cx.Release(object)
 	initialize, err := handleOf(cx.Get(object, "a"))
 	if err != nil {
+		state.release(err)
 		return errors.New("WAA 解释器缺少初始化函数")
 	}
 	defer cx.Release(initialize)
@@ -735,6 +742,7 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 		runtime.snapshot = snapshot.Handle
 		if shutdown := call.Arg(1); shutdown.Kind == mozjs.KindHandle {
 			runtime.shutdown = shutdown.Handle
+			runtime.hasShutdown.Store(true)
 		}
 		complete(nil)
 		return nil
@@ -1618,6 +1626,7 @@ func (runtime *Runtime) cleanupOnThread() {
 	cx.Release(runtime.runSnap)
 	cx.Release(runtime.deliver)
 	runtime.snapshot, runtime.shutdown, runtime.prompt, runtime.mouse, runtime.key, runtime.clear, runtime.setStorage, runtime.runSnap, runtime.deliver = 0, 0, 0, 0, 0, 0, 0, 0, 0
+	runtime.hasShutdown.Store(false)
 	clear(runtime.results)
 	runtime.pendingResults.Store(0)
 	runtime.metrics = nil
@@ -1627,16 +1636,18 @@ func (runtime *Runtime) cleanupOnThread() {
 
 // Close 幂等结束 VM 生命周期并停止事件循环，可跨 goroutine 调用
 // 先尝试执行 shutdown 回调（最多等 1 秒），再关闭循环并等待退出（最多等 1 秒）
-// 超时仍未退出时按 vmID 调用 InterruptVM 定向中断
+// 超时仍未退出时按 vmID 调用 InterruptVM 定向中断并等待分片线程完成清理
 func (runtime *Runtime) Close() {
 	runtime.closeOnce.Do(func() {
-		if runtime.shutdown != 0 {
+		if runtime.hasShutdown.Load() {
 			done := make(chan struct{})
 			if runtime.loop.post(func() {
-				if value, err := runtime.agent.invoke(runtime.shutdown, 0); err == nil {
-					runtime.agent.cx.ReleaseValue(value)
-				} else {
-					runtime.agent.release(err)
+				if runtime.shutdown != 0 && runtime.agent != nil {
+					if value, err := runtime.agent.invoke(runtime.shutdown, 0); err == nil {
+						runtime.agent.cx.ReleaseValue(value)
+					} else {
+						runtime.agent.release(err)
+					}
 				}
 				close(done)
 			}) {
@@ -1650,9 +1661,10 @@ func (runtime *Runtime) Close() {
 		select {
 		case <-runtime.loop.exited:
 		case <-time.After(time.Second):
-			if runtime.agent != nil {
-				runtime.agent.cx.InterruptVM(runtime.loop.vmID)
+			if cx := runtime.interruptCX.Load(); cx != nil {
+				cx.InterruptVM(runtime.loop.vmID)
 			}
+			<-runtime.loop.exited
 		}
 	})
 }

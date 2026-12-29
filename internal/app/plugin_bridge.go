@@ -13,6 +13,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
+const defaultPluginMediaLimit int64 = 256 << 20
+
 type pinnedAccountContextKey struct{}
 
 // WithPinnedAccountID attaches a specific AI Studio account ID (email) to the request context.
@@ -76,6 +78,7 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config) (*PluginRuntime, e
 		APIKeyState:         mgr.currentAPIKeyState,
 		Admin:               mgr,
 		MediaDir:            mediaDir,
+		MediaLimit:          defaultPluginMediaLimit,
 		VoicesDir:           voicesDir,
 		MediaLinks:          mgr.mediaLinks,
 		ResponseModes:       mgr.responseModes,
@@ -85,6 +88,7 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config) (*PluginRuntime, e
 		EgressProxy:         mgr.explicitOrOSProxy,
 		AllowedMCPHosts:     mgr.allowedMCPHosts,
 		AllowedWebhookHosts: mgr.allowedWebhookHosts,
+		AllowedMediaHosts:   mgr.allowedMediaHosts,
 		Lifecycle:           ctx,
 	})
 	rt := &PluginRuntime{
@@ -115,6 +119,12 @@ func (manager *runtimeManager) allowedWebhookHosts() string {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
 	return manager.activeManagement.AllowedWebhookHosts
+}
+
+func (manager *runtimeManager) allowedMediaHosts() string {
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+	return manager.activeManagement.AllowedMediaHosts
 }
 
 // PublicHandler returns the HTTP handler for OpenAI, Responses, Anthropic, and Gemini endpoints.
@@ -202,8 +212,10 @@ func (rt *PluginRuntime) MaxRegenerations() int {
 	rt.Manager.mu.RUnlock()
 	if cur != nil {
 		if ts, ok := cur.service.(*trackedService); ok && ts != nil {
-			if pooled, ok := ts.service.(*aistudio.PooledService); ok && pooled != nil && pooled.MaxRegenerations != nil {
-				return *pooled.MaxRegenerations
+			if pooled, ok := ts.service.(*aistudio.PooledService); ok && pooled != nil {
+				if v := pooled.EffectiveMaxRegenerations(); v != nil {
+					return *v
+				}
 			}
 		}
 	}
@@ -215,8 +227,8 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 	if rt == nil || rt.Manager == nil {
 		return
 	}
-	rt.Config = cfg
 	rt.Manager.mu.Lock()
+	rt.Config = cfg
 	rt.Manager.activeManagement = cfg
 	if rt.Manager.overrides.authStates != nil {
 		authStates := cfg.AuthStates
@@ -279,8 +291,7 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 		rt.Manager.setAPIKey(cfg.ProxyAPIKey, accounts)
 		rt.Manager.settings.Store(requestSettingsOf(cfg))
 		if pooled, ok := ts.service.(*aistudio.PooledService); ok && pooled != nil {
-			maxRegenerations := cfg.MaxRegenerations
-			pooled.MaxRegenerations = &maxRegenerations
+			pooled.SetMaxRegenerations(cfg.MaxRegenerations)
 		}
 		if ts.pool != nil {
 			ts.pool.SetRoutingStrategy(cfg.RoutingStrategy)

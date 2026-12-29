@@ -1692,8 +1692,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.3.8" {
-		t.Fatalf("expected plugin version 1.3.8, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.3.9" {
+		t.Fatalf("expected plugin version 1.3.9, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -2055,4 +2055,149 @@ func TestAuditFixesUnprefixedRouteZeroAccountAndNoteProxyPreservation(t *testing
 	if bucket.RemainingFraction != 0 || !strings.Contains(bucket.Description, "nonexistent@gmail.com") {
 		t.Fatalf("expected remaining=0 and unmatched account description, got %+v", bucket)
 	}
+}
+
+func TestAuditFixes_MediaPreserve_PollExpired_UpdateEnabled_DataDir_ConcurrentHotReload(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv("AISTUDIO2API_DATA_DIR", "")
+	t.Setenv("AISTUDIO_AUTH_STATES", "")
+
+	// 1. ParsePluginConfig without explicit data_dir must populate resolved DataDir.
+	pcfg, _, err := cpa.ParsePluginConfig([]byte("auto_start: false\n"))
+	if err != nil {
+		t.Fatalf("ParsePluginConfig failed: %v", err)
+	}
+	if strings.TrimSpace(pcfg.DataDir) == "" {
+		t.Fatalf("expected resolved DataDir to be populated when omitted in YAML")
+	}
+
+	// Pre-create .media file and an existing account in default accounts dir.
+	accountsDir := filepath.Join(pcfg.DataDir, "accounts")
+	mediaDir := filepath.Join(accountsDir, ".media")
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepMedia := filepath.Join(mediaDir, "keep-test-media.png")
+	if err := os.WriteFile(keepMedia, []byte("precious-media-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	accDir := filepath.Join(accountsDir, "existing@gmail.com")
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(accDir, "account.json"), []byte(`{"label":"existing@gmail.com","note":"keep me","enabled":true,"locale":"en-US","timezone":"America/Los_Angeles"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(accDir, "storage-state.json"), []byte(`{"cookies":[{"name":"SAPISID","value":"123","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-1PSID","value":"456","domain":".google.com","path":"/","expires":-1}]}`), 0o600)
+
+	p := cpa.NewPlugin(nil)
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, []byte(`{}`))
+	}()
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    []byte("waa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\nallowed_media_hosts: cdn.trusted.example\n"),
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	regRes, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq)
+	if err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+	regJSON, _ := json.Marshal(regRes)
+	if !strings.Contains(string(regJSON), `"allowed_media_hosts"`) {
+		t.Fatalf("expected allowed_media_hosts in registration ConfigFields")
+	}
+
+	// 2. Startup must NOT wipe existing files in <accountsDir>/.media (#5).
+	if raw, err := os.ReadFile(keepMedia); err != nil || string(raw) != "precious-media-bytes" {
+		t.Fatalf("expected .media file preserved on NewPluginRuntime, got %q err=%v", string(raw), err)
+	}
+
+	// 3. /status must report resolved non-empty data_dir (#15a).
+	statusReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/management/aistudio2api/status",
+	})
+	statusRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, statusReq)
+	if err != nil {
+		t.Fatalf("management /status failed: %v", err)
+	}
+	var statusBody map[string]any
+	if err := json.Unmarshal(statusRes.(pluginapi.ManagementResponse).Body, &statusBody); err != nil {
+		t.Fatalf("decode /status: %v", err)
+	}
+	if gotDir, _ := statusBody["data_dir"].(string); strings.TrimSpace(gotDir) == "" {
+		t.Fatalf("expected non-empty data_dir in /status, got %#v", statusBody)
+	}
+
+	// 4. auth.login.poll with unknown/expired state must return error, NOT existing account (#11).
+	pollReq, _ := json.Marshal(pluginapi.AuthLoginPollRequest{
+		Provider: cpa.ProviderID,
+		State:    "expired-or-unknown-state",
+	})
+	pollRes, err := p.HandleMethod(pluginabi.MethodAuthLoginPoll, pollReq)
+	if err != nil {
+		t.Fatalf("auth.login.poll failed: %v", err)
+	}
+	poll := pollRes.(pluginapi.AuthLoginPollResponse)
+	if poll.Status != pluginapi.AuthLoginStatusError {
+		t.Fatalf("expected status=error for unknown login state, got %+v", poll)
+	}
+
+	// 5. POST /accounts/update omitting enabled must preserve enabled=true (#13).
+	updReq, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodPost,
+		Path:   "/v0/management/aistudio2api/accounts/update",
+		Body:   []byte(`{"account_id":"existing@gmail.com","note":"updated note"}`),
+	})
+	updRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, updReq)
+	if err != nil {
+		t.Fatalf("accounts/update failed: %v", err)
+	}
+	if updRes.(pluginapi.ManagementResponse).StatusCode != http.StatusOK {
+		t.Fatalf("accounts/update status=%d body=%s", updRes.(pluginapi.ManagementResponse).StatusCode, string(updRes.(pluginapi.ManagementResponse).Body))
+	}
+	var updBody struct {
+		Account struct {
+			Enabled bool   `json:"enabled"`
+			Note    string `json:"note"`
+		} `json:"account"`
+	}
+	if err := json.Unmarshal(updRes.(pluginapi.ManagementResponse).Body, &updBody); err != nil {
+		t.Fatalf("decode accounts/update: %v", err)
+	}
+	if !updBody.Account.Enabled || updBody.Account.Note != "updated note" {
+		t.Fatalf("expected enabled=true preserved and note updated, got %+v", updBody.Account)
+	}
+
+	// 6. Concurrent ApplyLiveConfig + readers must be data-race-free (#1) and update cached hide_models (Opt 3).
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() failed: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 10 {
+				if idx%2 == 0 {
+					hide := ""
+					if j%2 == 1 {
+						hide = "gemini-3.1-pro-preview"
+					}
+					reloadReq, _ := json.Marshal(map[string]any{
+						"config_yaml":    []byte("waa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\nhide_models: " + hide + "\n"),
+						"schema_version": pluginabi.SchemaVersion,
+					})
+					_, _ = p.HandleMethod(pluginabi.MethodPluginReconfigure, reloadReq)
+				} else {
+					_ = rt.MaxRegenerations()
+					_ = rt.LoginBrowserStatus(true)
+					routeReq, _ := json.Marshal(pluginapi.ModelRouteRequest{RequestedModel: "aistudio/gemini-3.1-pro-preview"})
+					_, _ = p.HandleMethod(pluginabi.MethodModelRoute, routeReq)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

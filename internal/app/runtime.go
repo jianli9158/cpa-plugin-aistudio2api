@@ -120,8 +120,7 @@ func newRuntime(
 		Static:          transport,
 	})
 	pooled := aistudio.NewPooledService(pool, client)
-	maxRegenerations := cfg.MaxRegenerations
-	pooled.MaxRegenerations = &maxRegenerations
+	pooled.SetMaxRegenerations(cfg.MaxRegenerations)
 	service := newTrackedService(lifecycle, pooled, pool, requests, workers, cfg.RequestTimeout)
 	service.pooled = pooled
 	service.store = store
@@ -437,8 +436,7 @@ func (service *trackedService) SetHighDemandSwitchLimit(limit int, separate bool
 // ApplyHotConfig 热应用生成服务设置使其作用于后续请求，不影响进行中的请求
 func (service *trackedService) ApplyHotConfig(cfg config.Config) {
 	if service.pooled != nil {
-		maxReg := cfg.MaxRegenerations
-		service.pooled.MaxRegenerations = &maxReg
+		service.pooled.SetMaxRegenerations(cfg.MaxRegenerations)
 		service.pooled.SetRequestOptions(aistudio.RequestOptions{
 			BuildNativeNonstream:   cfg.BuildNativeNonstream,
 			BuildChatProtocol:      cfg.BuildChatProtocol,

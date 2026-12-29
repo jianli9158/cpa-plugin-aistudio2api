@@ -14,8 +14,16 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// geminiCacheTTL 是未指定 ttl 与 expireTime 时显式缓存的存活时间
-const geminiCacheTTL = time.Hour
+const (
+	// geminiCacheTTL 是未指定 ttl 与 expireTime 时显式缓存的存活时间
+	geminiCacheTTL = time.Hour
+	// geminiCacheMaxTTL 是显式缓存允许设置的最大存活时间，防止无限期驻留内存
+	geminiCacheMaxTTL = 7 * 24 * time.Hour
+	// geminiCacheMaxItems 是内存中保留的显式缓存最大条目数
+	geminiCacheMaxItems = 256
+	// geminiCacheMaxBytes 是内存中显式缓存估算内容的总字节上限
+	geminiCacheMaxBytes int64 = 256 << 20
+)
 
 // geminiCache 保存单个显式缓存的元数据、token 统计与创建后只读的请求前缀
 type geminiCache struct {
@@ -26,6 +34,7 @@ type geminiCache struct {
 	updated     time.Time
 	expires     time.Time
 	tokens      int64
+	sizeBytes   int64
 	// details 是缓存内容按模态细分的 token 数
 	details []aistudio.ModalityTokenCount
 	// tools 是缓存工具的逐项 token 数
@@ -33,11 +42,12 @@ type geminiCache struct {
 	request aistudio.GenerateRequest
 }
 
-// geminiCaches 按资源名保存显式缓存，过期条目在访问、列表与创建时惰性清理
-// items 及各条目的可变字段（expires、displayName、updated）均由 mu 保护
+// geminiCaches 按资源名保存显式缓存，过期条目在访问、列表与创建时惰性清理，并在超出条目数或字节上限时按创建时间淘汰最旧条目
+// items、totalBytes 及各条目的可变字段（expires、displayName、updated）均由 mu 保护
 type geminiCaches struct {
-	mu    sync.Mutex
-	items map[string]*geminiCache
+	mu         sync.Mutex
+	items      map[string]*geminiCache
+	totalBytes int64
 }
 
 func newGeminiCaches() *geminiCaches {
@@ -66,12 +76,18 @@ func (request geminiCacheRequest) expiration(now time.Time) (time.Time, bool, er
 		if err != nil {
 			return time.Time{}, false, fmt.Errorf("expireTime: %w", err)
 		}
+		if value.Sub(now) > geminiCacheMaxTTL {
+			return time.Time{}, false, fmt.Errorf("expireTime exceeds maximum allowed TTL of %s", geminiCacheMaxTTL)
+		}
 		return value, true, nil
 	}
 	if request.TTL != "" {
 		ttl, err := time.ParseDuration(request.TTL)
 		if err != nil || ttl <= 0 {
 			return time.Time{}, false, fmt.Errorf("ttl %q must be a positive duration such as \"300s\"", request.TTL)
+		}
+		if ttl > geminiCacheMaxTTL {
+			return time.Time{}, false, fmt.Errorf("ttl %q exceeds maximum allowed duration of %s", request.TTL, geminiCacheMaxTTL)
 		}
 		return now.Add(ttl), true, nil
 	}
@@ -95,23 +111,86 @@ func (caches *geminiCaches) get(name string) (*geminiCache, bool) {
 	return &snapshot, true
 }
 
+func estimateGeminiCacheBytes(req aistudio.GenerateRequest) int64 {
+	var total int64 = 1024
+	addParts := func(parts []aistudio.Part) {
+		for _, part := range parts {
+			total += int64(len(part.Text))
+			if part.InlineData != nil {
+				total += int64(len(part.InlineData.Data))
+				if raw := part.InlineData.RawBase64(); len(raw) > 0 && len(part.InlineData.Data) == 0 {
+					total += int64(len(raw))
+				}
+			}
+			if part.File != nil {
+				total += int64(len(part.File.ID) + len(part.File.Name))
+			}
+			if part.ExternalMedia != nil {
+				total += int64(len(part.ExternalMedia.URL))
+			}
+		}
+	}
+	for _, sys := range req.System {
+		total += int64(len(sys))
+	}
+	for _, content := range req.Contents {
+		addParts(content.Parts)
+	}
+	return total
+}
+
 // getLocked 查找未过期缓存并删除已过期条目，调用方须持有 mu
 func (caches *geminiCaches) getLocked(name string) (*geminiCache, bool) {
 	name = geminiCacheName(name)
 	cache, ok := caches.items[name]
 	if ok && !time.Now().Before(cache.expires) {
-		delete(caches.items, name)
+		caches.deleteLocked(name, cache)
 		return nil, false
 	}
 	return cache, ok
 }
 
-// add 保存新缓存并删除已过期的缓存
+func (caches *geminiCaches) deleteLocked(name string, cache *geminiCache) {
+	delete(caches.items, name)
+	caches.totalBytes -= cache.sizeBytes
+	if caches.totalBytes < 0 {
+		caches.totalBytes = 0
+	}
+}
+
+func (caches *geminiCaches) evictOldestLocked() bool {
+	var oldestName string
+	var oldest *geminiCache
+	for name, item := range caches.items {
+		if oldest == nil || item.created.Before(oldest.created) {
+			oldestName, oldest = name, item
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	caches.deleteLocked(oldestName, oldest)
+	return true
+}
+
+// add 保存新缓存，先清理已过期缓存，超出条目或总字节上限时按创建时间淘汰最旧缓存
 func (caches *geminiCaches) add(cache *geminiCache) geminiCacheMetadata {
+	if cache.sizeBytes <= 0 {
+		cache.sizeBytes = estimateGeminiCacheBytes(cache.request)
+	}
 	caches.mu.Lock()
 	defer caches.mu.Unlock()
 	caches.removeExpiredLocked(time.Now())
+	if existing, ok := caches.items[cache.name]; ok {
+		caches.deleteLocked(cache.name, existing)
+	}
+	for len(caches.items) >= geminiCacheMaxItems || (len(caches.items) > 0 && caches.totalBytes+cache.sizeBytes > geminiCacheMaxBytes) {
+		if !caches.evictOldestLocked() {
+			break
+		}
+	}
 	caches.items[cache.name] = cache
+	caches.totalBytes += cache.sizeBytes
 	return cache.object()
 }
 
@@ -157,14 +236,18 @@ func (caches *geminiCaches) delete(name string) bool {
 	defer caches.mu.Unlock()
 	cache, ok := caches.getLocked(name)
 	if ok {
-		delete(caches.items, cache.name)
+		caches.deleteLocked(cache.name, cache)
 	}
 	return ok
 }
 
 // removeExpiredLocked 删除过期时间不晚于 now 的缓存，调用方须持有 mu
 func (caches *geminiCaches) removeExpiredLocked(now time.Time) {
-	maps.DeleteFunc(caches.items, func(_ string, cache *geminiCache) bool { return !now.Before(cache.expires) })
+	for name, cache := range caches.items {
+		if !now.Before(cache.expires) {
+			caches.deleteLocked(name, cache)
+		}
+	}
 }
 
 // geminiCacheMetadata 是 CachedContent 资源的响应快照

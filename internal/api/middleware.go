@@ -693,8 +693,13 @@ func bodyLimitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+const (
+	maxRequestContentEncodings      = 3
+	maxRequestContentEncodingTokens = 8
+)
+
 // requestEncodingMiddleware 按 Content-Encoding 从外到内依次解压 gzip 与 zstd 请求体
-// 解压后的正文同样受 maxPublicBodyBytes 约束，不支持的编码返回 415
+// 限制最大嵌套解压层数防止内存与 CPU 放大，解压后的正文同样受 maxPublicBodyBytes 约束，不支持的编码返回 415
 func requestEncodingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := strings.Join(r.Header.Values("Content-Encoding"), ",")
@@ -703,11 +708,21 @@ func requestEncodingMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		encodings := strings.Split(header, ",")
+		if len(encodings) > maxRequestContentEncodingTokens {
+			writeRequestBodyError(w, r, http.StatusBadRequest, fmt.Sprintf("too many Content-Encoding entries (max %d)", maxRequestContentEncodingTokens))
+			return
+		}
 		var body io.Reader = r.Body
+		layers := 0
 		for index := len(encodings) - 1; index >= 0; index-- {
 			switch encoding := strings.ToLower(strings.TrimSpace(encodings[index])); encoding {
 			case "", "identity":
 			case "gzip", "x-gzip":
+				layers++
+				if layers > maxRequestContentEncodings {
+					writeRequestBodyError(w, r, http.StatusBadRequest, fmt.Sprintf("too many Content-Encoding layers (max %d)", maxRequestContentEncodings))
+					return
+				}
 				reader, err := gzip.NewReader(body)
 				if err != nil {
 					writeRequestBodyError(w, r, http.StatusBadRequest, fmt.Sprintf("invalid gzip request body: %v", err))
@@ -716,6 +731,11 @@ func requestEncodingMiddleware(next http.Handler) http.Handler {
 				defer reader.Close()
 				body = reader
 			case "zstd":
+				layers++
+				if layers > maxRequestContentEncodings {
+					writeRequestBodyError(w, r, http.StatusBadRequest, fmt.Sprintf("too many Content-Encoding layers (max %d)", maxRequestContentEncodings))
+					return
+				}
 				decoder, err := zstd.NewReader(body, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(uint64(maxPublicBodyBytes)))
 				if err != nil {
 					writeRequestBodyError(w, r, http.StatusBadRequest, fmt.Sprintf("invalid zstd request body: %v", err))

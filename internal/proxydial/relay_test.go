@@ -161,3 +161,46 @@ func TestConnectDialerPreservesCoalescedTunnelBytes(t *testing.T) {
 		t.Fatalf("follow-up echo got %q, err=%v", string(reply), err)
 	}
 }
+
+func TestConnectDialerPasswordOnlyAuth(t *testing.T) {
+	proxyListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyListener.Close()
+
+	gotAuthCh := make(chan string, 1)
+	go func() {
+		conn, acceptErr := proxyListener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		req, readErr := http.ReadRequest(bufio.NewReader(conn))
+		if readErr != nil {
+			return
+		}
+		gotAuthCh <- req.Header.Get("Proxy-Authorization")
+		_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	}()
+
+	proxyURL, err := url.Parse("http://:secret-token@" + proxyListener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := Dialer(proxyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := d.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatalf("DialContext password-only auth failed: %v", err)
+	}
+	_ = conn.Close()
+
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(":secret-token"))
+	if got := <-gotAuthCh; got != wantAuth {
+		t.Fatalf("Proxy-Authorization = %q, want %q", got, wantAuth)
+	}
+}
+

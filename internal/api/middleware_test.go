@@ -1,8 +1,12 @@
 package api
 
 import (
+	"bytes"
+	"compress/gzip"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -146,3 +150,46 @@ func TestDynamicAPIKeyHotReload(t *testing.T) {
 		t.Fatalf("cleared key cross-origin: code=%d want 401", code)
 	}
 }
+
+func TestRequestEncodingMiddlewareLimitsNestedLayers(t *testing.T) {
+	handler := requestEncodingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+
+	// 1. Valid single gzip layer succeeds.
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	_, _ = gzw.Write([]byte(`{"hello":"world"}`))
+	_ = gzw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(gzBuf.Bytes()))
+	req.Header.Set("Content-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"hello":"world"}` {
+		t.Fatalf("valid gzip: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 2. Exceeding maxRequestContentEncodings (4 zstd layers) must return 400.
+	reqTooDeep := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("payload"))
+	reqTooDeep.Header.Set("Content-Encoding", "zstd, zstd, zstd, zstd")
+	recTooDeep := httptest.NewRecorder()
+	handler.ServeHTTP(recTooDeep, reqTooDeep)
+	if recTooDeep.Code != http.StatusBadRequest {
+		t.Fatalf("4 nested zstd layers: code=%d want 400 body=%s", recTooDeep.Code, recTooDeep.Body.String())
+	}
+
+	// 3. Exceeding maxRequestContentEncodingTokens (9 identity tokens) must return 400.
+	reqManyTokens := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("payload"))
+	reqManyTokens.Header.Set("Content-Encoding", strings.Repeat("identity,", 9)+"identity")
+	recManyTokens := httptest.NewRecorder()
+	handler.ServeHTTP(recManyTokens, reqManyTokens)
+	if recManyTokens.Code != http.StatusBadRequest {
+		t.Fatalf("excessive Content-Encoding tokens: code=%d want 400", recManyTokens.Code)
+	}
+}
+

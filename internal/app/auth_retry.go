@@ -811,6 +811,9 @@ func (refresher *authRuntimeRefresher) renewUnboundWorker(
 	if extension, _, err := cached.AuthExtension(); err != nil || extension.Bound != nil || extension.OAuth != nil {
 		return nil
 	}
+	if !refresher.unboundRotateDue(accountID, authGen, workerGen, pageLoadedAt, time.Now()) {
+		return nil
+	}
 	rotateCtx, cancel := context.WithTimeout(ctx, backgroundRenewTimeout)
 	result, err := rotate(rotateCtx)
 	cancel()

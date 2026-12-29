@@ -28,6 +28,7 @@ type Plugin struct {
 	appCfg          config.Config
 	modelMappings   []config.ModelAlias
 	modelGroups     []config.ModelGroup
+	hiddenModels    map[string]bool
 	runtime         *app.PluginRuntime
 	hostCall        HostCallFunc
 	loginStateMu    sync.Mutex
@@ -49,6 +50,7 @@ type loginSessionState struct {
 	CreatedAt       time.Time
 	InitialAccounts map[string]struct{}
 	Provider        string
+	Browser         string
 	Done            bool
 	Account         *api.AdminAccount
 	ErrorMessage    string
@@ -411,6 +413,12 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Description: "英文逗号分隔的受信任后台交互 Webhook 主机/源白名单（默认留空禁用 Webhook 出站投递；始终禁止重定向与非公网 IP）",
 				},
 				{
+					Name:        "allowed_media_hosts",
+					Type:        pluginapi.ConfigFieldTypeString,
+					Default:     "",
+					Description: "英文逗号分隔的远程媒体 URL 下载白名单（留空默认允许公网域名，填 none/off 禁用全部远程媒体下载；始终禁止字面量私网/回环 IP 与本地保留域名）",
+				},
+				{
 					Name:        "first_event_timeout",
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "off",
@@ -541,6 +549,7 @@ func (p *Plugin) applyConfig(configYAML []byte, isReload bool) error {
 	p.appCfg = cfg
 	p.modelMappings, _ = config.ParseModelMapping(cfg.ModelMapping)
 	p.modelGroups, _ = config.ParseModelGroups(cfg.ModelGroups)
+	p.hiddenModels = buildHiddenModelSet(cfg.HideModels)
 	p.lastRegisterNs.Store(time.Now().UnixNano())
 	p.serviceStopped.Store(false)
 	rt := p.runtime
@@ -587,6 +596,7 @@ func (p *Plugin) handleShutdown() (any, error) {
 	p.runtime = nil
 	p.modelMappings = nil
 	p.modelGroups = nil
+	p.hiddenModels = nil
 	cancel := p.cancel
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.mu.Unlock()

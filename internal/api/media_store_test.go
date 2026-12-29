@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -74,3 +76,51 @@ func TestMediaDirectoryLimit(t *testing.T) {
 	}
 	assertMedia(name(3), mediaFileName(first), mediaFileName(second))
 }
+
+func TestMediaStoreZeroLimitPreservesFilesAndAtomicConcurrentSave(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png")
+	want := []byte("keep-existing-media")
+	if err := os.WriteFile(existing, want, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// MediaLimit == 0 must NOT delete existing files on startup or save.
+	_ = NewHandler(nil, Config{MediaDir: dir, MediaLimit: 0})
+	got, err := os.ReadFile(existing)
+	if err != nil || string(got) != string(want) {
+		t.Fatalf("expected existing media file preserved with MediaLimit=0, got %q err=%v", string(got), err)
+	}
+
+	store := &mediaStore{dir: dir, limit: 10 << 20}
+	payload := []byte(strings.Repeat("atomic-media-payload-", 256))
+	target := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := store.save(target, payload); err != nil {
+				t.Errorf("concurrent save failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	saved, err := os.ReadFile(filepath.Join(dir, target))
+	if err != nil {
+		t.Fatalf("read saved media: %v", err)
+	}
+	if string(saved) != string(payload) {
+		t.Fatalf("atomic save corrupted content: len=%d want=%d", len(saved), len(payload))
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), mediaTempPrefix) {
+			t.Fatalf("found leftover temp media file: %s", entry.Name())
+		}
+	}
+}
+

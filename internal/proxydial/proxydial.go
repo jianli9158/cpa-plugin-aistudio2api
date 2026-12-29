@@ -113,17 +113,24 @@ func (dialer *connectDialer) DialContext(ctx context.Context, network, address s
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = connection.Close()
 	})
-	defer stopCancel()
+	cancelStopped := false
+	defer func() {
+		if !cancelStopped {
+			stopCancel()
+		}
+	}()
 	request := (&http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: address},
 		Host:   address,
 		Header: make(http.Header),
 	}).WithContext(ctx)
-	if dialer.proxyURL.User != nil && dialer.proxyURL.User.Username() != "" {
-		password, _ := dialer.proxyURL.User.Password()
-		credentials := dialer.proxyURL.User.Username() + ":" + password
-		request.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(credentials)))
+	if dialer.proxyURL.User != nil {
+		password, hasPassword := dialer.proxyURL.User.Password()
+		if dialer.proxyURL.User.Username() != "" || hasPassword {
+			credentials := dialer.proxyURL.User.Username() + ":" + password
+			request.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(credentials)))
+		}
 	}
 	if err := request.Write(connection); err != nil {
 		return nil, err
@@ -139,6 +146,10 @@ func (dialer *connectDialer) DialContext(ctx context.Context, network, address s
 	}
 	if err := connection.SetDeadline(time.Time{}); err != nil {
 		return nil, err
+	}
+	cancelStopped = true
+	if !stopCancel() && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	success = true
 	if reader.Buffered() > 0 {

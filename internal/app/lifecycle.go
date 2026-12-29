@@ -97,6 +97,19 @@ func (overrides dataConfigOverrides) Apply(cfg *config.Config) {
 	}
 }
 
+func (overrides dataConfigOverrides) clone() dataConfigOverrides {
+	var copied dataConfigOverrides
+	if overrides.authStates != nil {
+		v := *overrides.authStates
+		copied.authStates = &v
+	}
+	if overrides.proxy != nil {
+		v := *overrides.proxy
+		copied.proxy = &v
+	}
+	return copied
+}
+
 // runtimeManager 在固定管理监听器内切换完整生成服务
 type runtimeManager struct {
 	lifecycle          context.Context
@@ -177,7 +190,11 @@ func (manager *runtimeManager) currentAPIKeyState() (string, map[string][]string
 	if value := manager.apiKey.Load(); value != nil {
 		return value.keys, value.accounts
 	}
-	return manager.activeManagement.ProxyAPIKey, apiKeyAccounts(manager.activeManagement.ProxyAPIKey, manager.activeManagement.APIKeyAccounts)
+	manager.mu.RLock()
+	proxyKey := manager.activeManagement.ProxyAPIKey
+	accountsRaw := manager.activeManagement.APIKeyAccounts
+	manager.mu.RUnlock()
+	return proxyKey, apiKeyAccounts(proxyKey, accountsRaw)
 }
 
 func (manager *runtimeManager) currentAPIKey() string {
@@ -218,20 +235,22 @@ func (manager *runtimeManager) startService(ctx context.Context) (api.AdminStatu
 	manager.mu.Lock()
 	current := manager.current
 	if current.service.State() != "STOPPED" {
-		status, err := current.admin.StartService(ctx)
 		manager.mu.Unlock()
-		return status, err
+		return current.admin.StartService(ctx)
 	}
 	launchCtx, launchCancel := context.WithCancel(manager.lifecycle)
 	manager.startCancel = launchCancel
 	manager.launching = make(chan struct{})
 	initial := manager.initial
 	manager.initial = nil
+	activeMgmt := manager.activeManagement
+	overrides := manager.overrides.clone()
+	currentCfg := current.config
 	manager.mu.Unlock()
 
 	var cfg config.Config
 	if manager.configPath == "" {
-		cfg = manager.activeManagement
+		cfg = activeMgmt
 	} else {
 		var loadErr error
 		cfg, loadErr = config.Load(manager.configPath)
@@ -240,7 +259,7 @@ func (manager *runtimeManager) startService(ctx context.Context) (api.AdminStatu
 			return api.AdminStatus{}, loadErr
 		}
 	}
-	manager.overrides.Apply(&cfg)
+	overrides.Apply(&cfg)
 	if err := cfg.Validate(); err != nil {
 		manager.finishStart(launchCancel)
 		return api.AdminStatus{}, err
@@ -249,7 +268,7 @@ func (manager *runtimeManager) startService(ctx context.Context) (api.AdminStatu
 	next := current
 	var err error
 	release := func() {}
-	if initial != current || !reflect.DeepEqual(cfg, current.config) {
+	if initial != current || !reflect.DeepEqual(cfg, currentCfg) {
 		manager.accountsMu.Lock()
 		release = manager.accountsMu.Unlock
 		if _, err := current.admin.StopService(ctx); err != nil {
@@ -275,7 +294,9 @@ func (manager *runtimeManager) startService(ctx context.Context) (api.AdminStatu
 	}
 
 	manager.configMu.Lock()
+	manager.mu.RLock()
 	saved := manager.activeManagement
+	manager.mu.RUnlock()
 	if manager.configPath != "" {
 		var loadErr error
 		saved, loadErr = config.Load(manager.configPath)
@@ -773,7 +794,10 @@ func (manager *runtimeManager) RuntimeConfig(ctx context.Context) (api.RuntimeCo
 	defer done()
 	value, err := current.admin.RuntimeConfig(ctx)
 	if err == nil {
-		value = manager.decorateRuntimeConfig(value, current.config)
+		manager.mu.RLock()
+		activeCfg := current.config
+		manager.mu.RUnlock()
+		value = manager.decorateRuntimeConfig(value, activeCfg)
 	}
 	return value, err
 }
@@ -808,7 +832,10 @@ func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value ap
 		thinkingGuard:      updated.ThinkingGuard,
 		sillyTavernKeys:    config.ScopedAPIKeys(updated.SillyTavernAPIKeys, updated.APIKey),
 	})
-	updated = manager.decorateRuntimeConfig(updated, current.config)
+	manager.mu.RLock()
+	activeCfg := current.config
+	manager.mu.RUnlock()
+	updated = manager.decorateRuntimeConfig(updated, activeCfg)
 	return updated, nil
 }
 
@@ -861,17 +888,21 @@ func (manager *runtimeManager) RecordAccessLog(entry api.AccessLog) {
 
 // decorateRuntimeConfig 标记配置所属的进程级与生成服务生效时机
 func (manager *runtimeManager) decorateRuntimeConfig(value api.RuntimeConfig, active config.Config) api.RuntimeConfig {
-	value.ActiveListenAddr = manager.activeManagement.ListenAddr
+	manager.mu.RLock()
+	activeMgmt := manager.activeManagement
+	overrides := manager.overrides.clone()
+	manager.mu.RUnlock()
+	value.ActiveListenAddr = activeMgmt.ListenAddr
 	value.ReservedListenAddr = manager.reservedListenAddr
-	value.ActiveAPIKey = manager.activeManagement.ProxyAPIKey
+	value.ActiveAPIKey = activeMgmt.ProxyAPIKey
 	value.ActivePreviewListenAddr = manager.previewAddress
 	value.ManagementRestartRequired = value.ListenAddr != value.ActiveListenAddr && value.ListenAddr != value.ReservedListenAddr || value.APIKey != value.ActiveAPIKey ||
-		value.PreviewListenAddr != manager.activeManagement.PreviewListenAddr
+		value.PreviewListenAddr != activeMgmt.PreviewListenAddr
 	value.ManagementRestartRequired = value.ManagementRestartRequired ||
-		value.AdminAuthEnabled != manager.activeManagement.AdminAuthEnabled ||
-		value.AdminUsername != manager.activeManagement.AdminUsername ||
-		value.SavedAdminPassword != manager.activeManagement.AdminPassword
-	value.ServiceRestartRequired = !sameDataConfig(value, active, manager.overrides)
+		value.AdminAuthEnabled != activeMgmt.AdminAuthEnabled ||
+		value.AdminUsername != activeMgmt.AdminUsername ||
+		value.SavedAdminPassword != activeMgmt.AdminPassword
+	value.ServiceRestartRequired = !sameDataConfig(value, active, overrides)
 	return value
 }
 

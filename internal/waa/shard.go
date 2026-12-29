@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	cryptorand "crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -219,9 +220,15 @@ func (shard *waaShard) initOnThread() error {
 }
 
 // initSharedAssets 在分片锚点 Realm 中编译只读宿主脚本、解析共享形状表并登记无状态 Go 原生函数
-func (shard *waaShard) initSharedAssets() error {
+func (shard *waaShard) initSharedAssets() (retErr error) {
 	cx := shard.cx
 	anchor := shard.anchor
+	defer func() {
+		var thrown *mozjs.Error
+		if retErr != nil && errors.As(retErr, &thrown) {
+			cx.Release(thrown.Value)
+		}
+	}()
 	var err error
 	if shard.installDOM, err = handleOf(cx.Evaluate(anchor, domJavaScript, hostScriptName, 1)); err != nil {
 		return fmt.Errorf("编译 WAA DOM 宿主: %w", err)

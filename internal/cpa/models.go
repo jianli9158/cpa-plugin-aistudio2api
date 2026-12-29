@@ -358,10 +358,7 @@ func (p *Plugin) assistantModelsEnabled() bool {
 	return boolOrDefault(p.Config().EnableAssistantModels, false)
 }
 
-func (p *Plugin) hiddenModelSet() map[string]bool {
-	p.mu.RLock()
-	raw := p.appCfg.HideModels
-	p.mu.RUnlock()
+func buildHiddenModelSet(raw string) map[string]bool {
 	ids := config.ModelList(raw)
 	if len(ids) == 0 {
 		return nil
@@ -371,6 +368,17 @@ func (p *Plugin) hiddenModelSet() map[string]bool {
 		hidden[strings.ToLower(strings.TrimPrefix(strings.TrimSpace(id), "models/"))] = true
 	}
 	return hidden
+}
+
+func (p *Plugin) hiddenModelSet() map[string]bool {
+	p.mu.RLock()
+	cached := p.hiddenModels
+	raw := p.appCfg.HideModels
+	p.mu.RUnlock()
+	if cached != nil || raw == "" {
+		return cached
+	}
+	return buildHiddenModelSet(raw)
 }
 
 func (p *Plugin) isModelHidden(modelID string) bool {

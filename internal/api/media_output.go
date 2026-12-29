@@ -26,12 +26,16 @@ type mediaOutput struct {
 	store *mediaStore
 }
 
-// mediaStore 按内容 SHA-256 命名保存生成媒体，总大小超过 limit 字节时按修改时间从旧到新回收
-// mu 仅串行化 trim 目录扫描与删除，文件写入与时间戳刷新直接操作文件系统
+const mediaTempPrefix = ".tmp-media-"
+
+// mediaStore 按内容 SHA-256 命名保存生成媒体，使用内存索引维护目录总大小，仅在超过 limit 字节时按修改时间从旧到新回收
 type mediaStore struct {
-	dir   string
-	limit int64
-	mu    sync.Mutex
+	dir    string
+	limit  int64
+	mu     sync.Mutex
+	loaded bool
+	files  map[string]mediaFile
+	total  int64
 }
 
 // mediaFile 是媒体目录中的一个文件，修改时间为最近一次使用的时间
@@ -41,8 +45,51 @@ type mediaFile struct {
 	used time.Time
 }
 
-// save 写入媒体文件，已存在的文件只刷新使用时间，写入新文件后按上限回收
+func (store *mediaStore) loadIndexLocked() error {
+	entries, err := os.ReadDir(store.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		store.files = make(map[string]mediaFile)
+		store.total = 0
+		store.loaded = true
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	files := make(map[string]mediaFile, len(entries))
+	var total int64
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || strings.HasPrefix(entry.Name(), mediaTempPrefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		files[entry.Name()] = mediaFile{name: entry.Name(), size: info.Size(), used: info.ModTime()}
+		total += info.Size()
+	}
+	store.files = files
+	store.total = total
+	store.loaded = true
+	return nil
+}
+
+func (store *mediaStore) ensureLoadedLocked() error {
+	if store.loaded {
+		return nil
+	}
+	return store.loadIndexLocked()
+}
+
+// save 以临时文件+原子重命名写入媒体文件，已存在的文件只刷新使用时间，写入新文件后仅在超限时按上限回收
 func (store *mediaStore) save(name string, data []byte) error {
+	if !filepath.IsLocal(name) {
+		return fmt.Errorf("invalid media file name %q", name)
+	}
 	path := filepath.Join(store.dir, name)
 	if _, err := os.Stat(path); err == nil {
 		store.touch(name)
@@ -51,12 +98,53 @@ func (store *mediaStore) save(name string, data []byte) error {
 	if err := os.MkdirAll(store.dir, 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(store.dir, mediaTempPrefix+"*")
+	if err != nil {
 		return err
 	}
-	if err := store.trim(); err != nil {
-		slog.Warn("媒体目录回收失败", "dir", store.dir, "error", err)
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
 	}
+	if err := tmpFile.Chmod(0o644); err != nil && !errors.Is(err, fs.ErrPermission) {
+		// Windows 上部分文件系统忽略 chmod，不阻断写入
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		if _, statErr := os.Stat(path); statErr == nil {
+			store.touch(name)
+			return nil
+		}
+		return err
+	}
+	cleanupTmp = false
+
+	now := time.Now()
+	store.mu.Lock()
+	if loadErr := store.ensureLoadedLocked(); loadErr == nil {
+		if prev, exists := store.files[name]; exists {
+			store.total -= prev.size
+		}
+		store.files[name] = mediaFile{name: name, size: int64(len(data)), used: now}
+		store.total += int64(len(data))
+		if store.limit > 0 && store.total > store.limit {
+			if trimErr := store.evictLocked(); trimErr != nil {
+				slog.Warn("媒体目录回收失败", "dir", store.dir, "error", trimErr)
+			}
+		}
+	} else {
+		slog.Warn("媒体目录索引加载失败", "dir", store.dir, "error", loadErr)
+	}
+	store.mu.Unlock()
 	return nil
 }
 
@@ -68,48 +156,75 @@ func (store *mediaStore) touch(name string) {
 	now := time.Now()
 	if err := os.Chtimes(filepath.Join(store.dir, name), now, now); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		slog.Warn("刷新媒体文件使用时间失败", "file", name, "error", err)
+		return
 	}
+	store.mu.Lock()
+	if store.loaded {
+		if entry, ok := store.files[name]; ok {
+			entry.used = now
+			store.files[name] = entry
+		}
+	}
+	store.mu.Unlock()
 }
 
-func (store *mediaStore) trim() error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	entries, err := os.ReadDir(store.dir)
-	if errors.Is(err, fs.ErrNotExist) {
+func (store *mediaStore) evictLocked() error {
+	if store.limit <= 0 {
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	files := make([]mediaFile, 0, len(entries))
+	// 仅在真正触发淘汰时刷新磁盘元数据，兼容外部修改 mtime 或手动删文件，同时保持常规写入 O(1)
+	files := make([]mediaFile, 0, len(store.files))
 	var total int64
-	for _, entry := range entries {
-		if !entry.Type().IsRegular() {
-			continue
-		}
-		info, err := entry.Info()
+	for name, entry := range store.files {
+		info, err := os.Stat(filepath.Join(store.dir, name))
 		if errors.Is(err, fs.ErrNotExist) {
+			delete(store.files, name)
 			continue
 		}
-		if err != nil {
-			return err
+		if err == nil {
+			entry.size = info.Size()
+			entry.used = info.ModTime()
+			store.files[name] = entry
 		}
-		files = append(files, mediaFile{name: entry.Name(), size: info.Size(), used: info.ModTime()})
-		total += info.Size()
+		files = append(files, entry)
+		total += entry.size
+	}
+	store.total = total
+	if total <= store.limit {
+		return nil
 	}
 	slices.SortFunc(files, func(a, b mediaFile) int { return a.used.Compare(b.used) })
 	var removeErr error
 	for _, file := range files {
-		if total <= store.limit {
+		if store.total <= store.limit {
 			break
 		}
 		if err := os.Remove(filepath.Join(store.dir, file.name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			removeErr = errors.Join(removeErr, err)
 			continue
 		}
-		total -= file.size
+		delete(store.files, file.name)
+		store.total -= file.size
+		if store.total < 0 {
+			store.total = 0
+		}
 	}
 	return removeErr
+}
+
+func (store *mediaStore) trim() error {
+	if store.limit <= 0 {
+		return nil
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if err := store.loadIndexLocked(); err != nil {
+		return err
+	}
+	if store.total <= store.limit {
+		return nil
+	}
+	return store.evictLocked()
 }
 
 var mediaExtensions = map[string]string{

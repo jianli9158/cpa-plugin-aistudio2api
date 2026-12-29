@@ -49,6 +49,8 @@ type Config struct {
 	AllowedMCPHosts func() string
 	// AllowedWebhookHosts 返回管理员允许投递后台交互 Webhook 的主机/源白名单（逗号分隔，为空时默认拒绝全部 Webhook 投递）
 	AllowedWebhookHosts func() string
+	// AllowedMediaHosts 返回管理员允许下载远程媒体 URL 的主机/源白名单（留空默认允许公网域名，none/off 表示禁用全部远程媒体下载）
+	AllowedMediaHosts func() string
 	// States 持久保存 Responses、Interactions 与 Chat 音频回复的续接节点，为空时只保存在内存中
 	States StateStore
 	// VoicesDir 是 Voice Design 自定义声音的保存目录
@@ -83,11 +85,14 @@ type server struct {
 	voiceRankings voiceRankings
 	// liveInteractions 保存 Live Interactions 会话配置与临时令牌
 	liveInteractions *liveInteractionStore
-	// remoteMediaMu 保护按当前出口代理复用的远程媒体客户端与底层 Transport
+	// remoteMediaMu 保护按当前出口代理与白名单复用的远程媒体客户端与底层 Transport
 	remoteMediaMu        sync.Mutex
 	remoteMediaProxy     string
+	remoteMediaAllowlist string
 	remoteMediaClient    *http.Client
 	remoteMediaTransport *http.Transport
+	// webhookSem 限制并发活跃的 Webhook 重试投递协程数量
+	webhookSem chan struct{}
 }
 
 var idSequence atomic.Uint64
@@ -98,6 +103,7 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 		service: service, config: config, responseStates: newResponseStateStore(config.States), uploads: newGeminiUploads(), caches: newGeminiCaches(),
 		thoughtSignatures: newThoughtSignatureStore(), pairing: &pairingTokens{}, loginViews: &loginViews{}, accountTasks: &accountTasks{},
 		media: &mediaStore{dir: config.MediaDir, limit: config.MediaLimit}, voices: &voiceStore{dir: config.VoicesDir}, liveInteractions: newLiveInteractionStore(),
+		webhookSem: make(chan struct{}, interactionWebhookMaxActive),
 	}
 	if config.MediaDir != "" {
 		if err := s.media.trim(); err != nil {

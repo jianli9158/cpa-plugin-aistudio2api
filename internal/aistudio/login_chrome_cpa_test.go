@@ -2,13 +2,18 @@ package aistudio
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestWaitForDevToolsActivePortWithGrace_DeElevatedChildReadyAfterLauncherExit(t *testing.T) {
@@ -112,3 +117,82 @@ func TestPrepareChromeProxyArgNormalizesSocks5h(t *testing.T) {
 		t.Fatalf("expected local socks5 relay url, got %q", gotAuth)
 	}
 }
+
+func TestCDPSessionPoolReusesConnectionAndRegistersStealthOnce(t *testing.T) {
+	var dials atomic.Int32
+	var addScriptCalls atomic.Int32
+	var pageEnableCalls atomic.Int32
+	var activeConns atomic.Int32
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		dials.Add(1)
+		activeConns.Add(1)
+		defer func() {
+			activeConns.Add(-1)
+			_ = conn.Close()
+		}()
+		for {
+			var req struct {
+				ID     int    `json:"id"`
+				Method string `json:"method"`
+			}
+			if err := conn.ReadJSON(&req); err != nil {
+				return
+			}
+			result := map[string]any{}
+			switch req.Method {
+			case "Page.enable":
+				pageEnableCalls.Add(1)
+			case "Page.addScriptToEvaluateOnNewDocument":
+				addScriptCalls.Add(1)
+				result["identifier"] = "1"
+			case "Network.getAllCookies":
+				result["cookies"] = []any{}
+			case "Runtime.evaluate":
+				result["result"] = map[string]any{"type": "string", "value": `{"ready":true,"hasPrompt":true,"email":"user@example.com"}`}
+			}
+			resp, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
+			if err := conn.WriteMessage(websocket.TextMessage, resp); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	pool := newCDPSessionPool()
+	defer pool.closeAll()
+
+	ctx := t.Context()
+	for range 8 {
+		pool.ensureStealth(ctx, wsURL)
+	}
+	for range 3 {
+		_, info, err := pool.inspectAIStudioPage(ctx, wsURL)
+		if err != nil {
+			t.Fatalf("inspectAIStudioPage failed: %v", err)
+		}
+		if info.Email != "user@example.com" {
+			t.Fatalf("unexpected inspected email: %q", info.Email)
+		}
+	}
+
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected single persistent CDP WebSocket dial, got %d", got)
+	}
+	if got := addScriptCalls.Load(); got != 1 {
+		t.Fatalf("expected Page.addScriptToEvaluateOnNewDocument called once, got %d", got)
+	}
+	if got := pageEnableCalls.Load(); got != 1 {
+		t.Fatalf("expected Page.enable called once, got %d", got)
+	}
+	if got := activeConns.Load(); got != 1 {
+		t.Fatalf("expected CDP WebSocket to stay open during login session, got %d active", got)
+	}
+	pool.closeAll()
+}
+
