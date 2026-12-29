@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -891,6 +892,9 @@ func TestSchedulerPickDefersToHostSessionAffinityWhenPartialPoolCooldown(t *test
 	if sResp.Handled {
 		t.Fatalf("expected Handled=false when hostDispatched and >=1 candidate is eligible so host SessionAffinitySelector runs, got: %+v", sResp)
 	}
+	if !slices.Equal(sResp.ExcludeCandidates, []string{"aistudio2api-cooled@example.com.json"}) {
+		t.Fatalf("expected cooling candidate to be excluded while deferring to host, got ExcludeCandidates=%v", sResp.ExcludeCandidates)
+	}
 
 	// When host RoundRobin/SessionAffinity dispatches to healthy@example.com, executor keeps it pinned;
 	// when dispatched to cooled@example.com on the cooled model, executor unpins so PooledService fails over.
@@ -1714,8 +1718,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.4.0" {
-		t.Fatalf("expected plugin version 1.4.0, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.4.1" {
+		t.Fatalf("expected plugin version 1.4.1, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -2275,4 +2279,275 @@ func TestModelRouteStripsOneMillionContextSuffix(t *testing.T) {
 	if !unprefixed.Handled || unprefixed.TargetModel != "gemini-3.8-flash" {
 		t.Fatalf("expected unprefixed [1m] route handled with TargetModel=gemini-3.8-flash, got %+v", unprefixed)
 	}
+}
+
+func TestSchedulerAcrossPrioritiesAndMixedProviderFailover(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+	_ = os.MkdirAll(filepath.Join(tmpDir, ".cli-proxy-api"), 0o700)
+
+	for _, email := range []string{"a@example.com", "b@example.com", "c@example.com"} {
+		accDir := filepath.Join(tmpDir, "accounts", email)
+		_ = os.MkdirAll(accDir, 0o700)
+		_ = os.WriteFile(filepath.Join(accDir, "account.json"), []byte(`{"label":"`+email+`","enabled":true,"locale":"en-US","timezone":"UTC"}`), 0o600)
+		_ = os.WriteFile(filepath.Join(accDir, "storage-state.json"), []byte(`{"cookies":[{"name":"SAPISID","value":"123","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-1PAPISID","value":"456","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-3PAPISID","value":"789","domain":".google.com","path":"/","expires":-1}]}`), 0o600)
+	}
+
+	p := cpa.NewPlugin(nil)
+	t.Cleanup(func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
+	})
+
+	cfgYAML := []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	regRes, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq)
+	if err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+	regWire, err := json.Marshal(regRes)
+	if err != nil {
+		t.Fatalf("marshal registration failed: %v", err)
+	}
+	var regParsed struct {
+		Capabilities struct {
+			Scheduler                 bool `json:"scheduler"`
+			SchedulerAcrossPriorities bool `json:"scheduler_across_priorities"`
+		} `json:"capabilities"`
+	}
+	if err := json.Unmarshal(regWire, &regParsed); err != nil {
+		t.Fatalf("unmarshal registration failed: %v", err)
+	}
+	if !regParsed.Capabilities.Scheduler || !regParsed.Capabilities.SchedulerAcrossPriorities {
+		t.Fatalf("expected scheduler and scheduler_across_priorities capabilities enabled, got %+v", regParsed.Capabilities)
+	}
+
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() failed: %v", err)
+	}
+	catalog := []aistudio.Model{
+		{ID: "test-chat", Name: "Chat", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
+		{ID: "test-other", Name: "Other", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
+	}
+	for _, email := range []string{"a@example.com", "b@example.com", "c@example.com"} {
+		if err := rt.Pool().SetCatalog(email, aistudio.BenefitTierPro, catalog); err != nil {
+			t.Fatalf("SetCatalog %s failed: %v", email, err)
+		}
+	}
+
+	// Issue #22 Part A setup:
+	// A@300 excluded by CPA host (not in Candidates), cooled only for test-other.
+	// B@200 cooled for test-chat (2h quota cooldown).
+	// C@100 ready for test-chat.
+	now := time.Now()
+	otherScope := aistudio.ChannelCooldownScope(aistudio.ChannelPlayground, "test-other")
+	chatScope := aistudio.ChannelCooldownScope(aistudio.ChannelPlayground, "test-chat")
+	if err := rt.Pool().MarkCooldownIfGeneration("a@example.com", otherScope, 1, now, now.Add(2*time.Hour), aistudio.PlanLimitKind+": quota exceeded"); err != nil {
+		t.Fatalf("mark cooldown A failed: %v", err)
+	}
+	if err := rt.Pool().MarkCooldownIfGeneration("b@example.com", chatScope, 1, now, now.Add(2*time.Hour), aistudio.PlanLimitKind+": quota exceeded"); err != nil {
+		t.Fatalf("mark cooldown B failed: %v", err)
+	}
+
+	pick := func(t *testing.T, req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPickResponse {
+		t.Helper()
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal scheduler.pick request: %v", err)
+		}
+		res, err := p.HandleMethod(pluginabi.MethodSchedulerPick, raw)
+		if err != nil {
+			t.Fatalf("scheduler.pick failed: %v", err)
+		}
+		wire, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("marshal scheduler.pick response: %v", err)
+		}
+		var parsed pluginapi.SchedulerPickResponse
+		if err := json.Unmarshal(wire, &parsed); err != nil {
+			t.Fatalf("unmarshal scheduler.pick response: %v", err)
+		}
+		return parsed
+	}
+
+	candB := pluginapi.SchedulerAuthCandidate{
+		ID:         "aistudio2api-b@example.com.json",
+		Provider:   "aistudio2api",
+		Priority:   200,
+		Status:     "active",
+		Attributes: map[string]string{"provider": "aistudio2api", "account_id": "b@example.com"},
+	}
+	candC := pluginapi.SchedulerAuthCandidate{
+		ID:         "aistudio2api-c@example.com.json",
+		Provider:   "aistudio2api",
+		Priority:   100,
+		Status:     "active",
+		Attributes: map[string]string{"provider": "aistudio2api", "account_id": "c@example.com"},
+	}
+
+	t.Run("cooled higher priority tier excludes B and preserves ready lower tier C", func(t *testing.T) {
+		for _, modelName := range []string{"test-chat", "test-chat[1m]", "test-chat-search"} {
+			resp := pick(t, pluginapi.SchedulerPickRequest{
+				Provider:   "aistudio2api",
+				Providers:  []string{"aistudio2api"},
+				Model:      modelName,
+				Options:    pluginapi.SchedulerOptions{Metadata: map[string]any{pluginapi.SelectionIDMetadataKey: "sel-tier"}},
+				Candidates: []pluginapi.SchedulerAuthCandidate{candB, candC},
+			})
+			if resp.Handled || resp.Reject {
+				t.Fatalf("model=%s: expected Handled=false, Reject=false so host picks C, got %+v", modelName, resp)
+			}
+			if !slices.Equal(resp.ExcludeCandidates, []string{candB.ID}) {
+				t.Fatalf("model=%s: expected ExcludeCandidates=[%s], got %v", modelName, candB.ID, resp.ExcludeCandidates)
+			}
+		}
+	})
+
+	t.Run("mixed route excludes cooled AI Studio candidates for both same-tier and lower-tier backups", func(t *testing.T) {
+		if err := rt.Pool().MarkCooldownIfGeneration("c@example.com", chatScope, 1, now, now.Add(90*time.Minute), aistudio.DailyLimitKind+": rpd exhausted"); err != nil {
+			t.Fatalf("mark cooldown C failed: %v", err)
+		}
+		wantExcluded := []string{candB.ID, candC.ID}
+		for _, mode := range []string{"lower-tier-backup", "same-tier-backup"} {
+			req := pluginapi.SchedulerPickRequest{
+				Provider:   "",
+				Providers:  []string{"aistudio2api", "openai-backup"},
+				Model:      "test-chat",
+				Options:    pluginapi.SchedulerOptions{Metadata: map[string]any{pluginapi.SelectionIDMetadataKey: "sel-mixed"}},
+				Candidates: []pluginapi.SchedulerAuthCandidate{candB, candC},
+			}
+			if mode == "same-tier-backup" {
+				req.Candidates = append(req.Candidates, pluginapi.SchedulerAuthCandidate{
+					ID:       "backup-1.json",
+					Provider: "openai-backup",
+					Priority: 100,
+					Status:   "active",
+				})
+			}
+			resp := pick(t, req)
+			if resp.Handled || resp.Reject || !slices.Equal(resp.ExcludeCandidates, wantExcluded) {
+				t.Fatalf("%s: expected ExcludeCandidates=%v with Handled=false, got %+v", mode, wantExcluded, resp)
+			}
+		}
+	})
+
+	t.Run("AI Studio only route with full quota cooldown returns 429 and retry_after based on earliest reset", func(t *testing.T) {
+		resp := pick(t, pluginapi.SchedulerPickRequest{
+			Provider:   "aistudio2api",
+			Providers:  []string{"aistudio2api"},
+			Model:      "test-chat",
+			Options:    pluginapi.SchedulerOptions{Metadata: map[string]any{pluginapi.SelectionIDMetadataKey: "sel-429"}},
+			Candidates: []pluginapi.SchedulerAuthCandidate{candB, candC},
+		})
+		if !resp.Handled || !resp.Reject {
+			t.Fatalf("expected Handled=true, Reject=true, got %+v", resp)
+		}
+		if resp.RejectCode != "rate_limit_exceeded" || resp.RejectHTTPStatus != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 rate_limit_exceeded, got code=%q status=%d (%+v)", resp.RejectCode, resp.RejectHTTPStatus, resp)
+		}
+		// Earliest reset is C at ~90 minutes (5400s), B is 120 minutes (7200s).
+		if resp.RejectRetryAfterSeconds < 5000 || resp.RejectRetryAfterSeconds > 5500 {
+			t.Fatalf("expected RejectRetryAfterSeconds near earliest reset (~5400s), got %d", resp.RejectRetryAfterSeconds)
+		}
+	})
+
+	t.Run("non-quota rejections never map to 429 rate_limit_exceeded", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			reason     string
+			wantCode   string
+			wantStatus int
+		}{
+			{name: "account_rejection", reason: aistudio.AccountRejectionKind + ": HTTP 403 code 7", wantCode: "account_unavailable", wantStatus: http.StatusServiceUnavailable},
+			{name: "region_rejection", reason: aistudio.RegionRejectionKind + ": unsupported region", wantCode: "region_not_supported", wantStatus: http.StatusForbidden},
+			{name: "unknown_non_quota", reason: "upstream_internal_failure", wantCode: "account_unavailable", wantStatus: http.StatusServiceUnavailable},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := rt.Pool().ClearCooldown("b@example.com", ""); err != nil {
+					t.Fatal(err)
+				}
+				if err := rt.Pool().ClearCooldown("c@example.com", ""); err != nil {
+					t.Fatal(err)
+				}
+				until := time.Now().Add(10 * time.Minute)
+				if err := rt.Pool().MarkCooldownIfGeneration("b@example.com", chatScope, 1, time.Now(), until, tc.reason); err != nil {
+					t.Fatal(err)
+				}
+				if err := rt.Pool().MarkCooldownIfGeneration("c@example.com", chatScope, 1, time.Now(), until, tc.reason); err != nil {
+					t.Fatal(err)
+				}
+				resp := pick(t, pluginapi.SchedulerPickRequest{
+					Provider:   "aistudio2api",
+					Providers:  []string{"aistudio2api"},
+					Model:      "test-chat",
+					Options:    pluginapi.SchedulerOptions{Metadata: map[string]any{pluginapi.SelectionIDMetadataKey: "sel-nonquota"}},
+					Candidates: []pluginapi.SchedulerAuthCandidate{candB, candC},
+				})
+				if !resp.Handled || !resp.Reject {
+					t.Fatalf("expected rejection for %s, got %+v", tc.name, resp)
+				}
+				if resp.RejectCode != tc.wantCode || resp.RejectHTTPStatus != tc.wantStatus || resp.RejectRetryAfterSeconds != 0 {
+					t.Fatalf("got code=%q status=%d retryAfter=%d, want code=%q status=%d retryAfter=0", resp.RejectCode, resp.RejectHTTPStatus, resp.RejectRetryAfterSeconds, tc.wantCode, tc.wantStatus)
+				}
+			})
+		}
+	})
+
+	t.Run("short quota cooldown (<=60s) on AI Studio only route does not reject or exclude all candidates", func(t *testing.T) {
+		if err := rt.Pool().ClearCooldown("b@example.com", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.Pool().ClearCooldown("c@example.com", ""); err != nil {
+			t.Fatal(err)
+		}
+		shortUntil := time.Now().Add(30 * time.Second)
+		if err := rt.Pool().MarkCooldownIfGeneration("b@example.com", chatScope, 1, time.Now(), shortUntil, aistudio.ShortLimitKind+": rpm"); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.Pool().MarkCooldownIfGeneration("c@example.com", chatScope, 1, time.Now(), shortUntil, aistudio.ShortLimitKind+": rpm"); err != nil {
+			t.Fatal(err)
+		}
+		resp := pick(t, pluginapi.SchedulerPickRequest{
+			Provider:   "aistudio2api",
+			Providers:  []string{"aistudio2api"},
+			Model:      "test-chat",
+			Options:    pluginapi.SchedulerOptions{Metadata: map[string]any{pluginapi.SelectionIDMetadataKey: "sel-short"}},
+			Candidates: []pluginapi.SchedulerAuthCandidate{candB, candC},
+		})
+		if resp.Handled || resp.Reject || len(resp.ExcludeCandidates) != 0 {
+			t.Fatalf("expected short cooldown to defer without excluding all candidates, got %+v", resp)
+		}
+	})
+
+	t.Run("serviceStopped excludes AI Studio on mixed route and rejects with 503 on single provider", func(t *testing.T) {
+		if _, err := p.HandleMethod(pluginabi.MethodPluginQuiesce, nil); err != nil {
+			t.Fatalf("plugin.quiesce failed: %v", err)
+		}
+		mixedResp := pick(t, pluginapi.SchedulerPickRequest{
+			Provider:   "",
+			Providers:  []string{"aistudio2api", "openai-backup"},
+			Model:      "test-chat",
+			Options:    pluginapi.SchedulerOptions{Metadata: map[string]any{pluginapi.SelectionIDMetadataKey: "sel-stop-mixed"}},
+			Candidates: []pluginapi.SchedulerAuthCandidate{candB, candC},
+		})
+		if mixedResp.Handled || mixedResp.Reject || !slices.Equal(mixedResp.ExcludeCandidates, []string{candB.ID, candC.ID}) {
+			t.Fatalf("expected stopped plugin on mixed route to exclude AI Studio candidates, got %+v", mixedResp)
+		}
+
+		soloResp := pick(t, pluginapi.SchedulerPickRequest{
+			Provider:   "aistudio2api",
+			Providers:  []string{"aistudio2api"},
+			Model:      "test-chat",
+			Options:    pluginapi.SchedulerOptions{Metadata: map[string]any{pluginapi.SelectionIDMetadataKey: "sel-stop-solo"}},
+			Candidates: []pluginapi.SchedulerAuthCandidate{candB, candC},
+		})
+		if !soloResp.Handled || !soloResp.Reject || soloResp.RejectCode != "service_stopped" || soloResp.RejectHTTPStatus != http.StatusServiceUnavailable {
+			t.Fatalf("expected stopped plugin on solo route to reject with 503 service_stopped, got %+v", soloResp)
+		}
+	})
 }

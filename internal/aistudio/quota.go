@@ -44,6 +44,32 @@ func quotaCooldownReason(reason string) bool {
 	return slices.ContainsFunc(quotaCooldownKinds, func(kind string) bool { return strings.HasPrefix(reason, kind+": ") })
 }
 
+// IsQuotaCooldownReason 判断冷却原因是否属于额度/限流类冷却，用于避免将非配额失败映射为 429。
+func IsQuotaCooldownReason(reason string) bool {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		return true
+	}
+	if strings.HasPrefix(trimmed, AccountRejectionKind) ||
+		strings.HasPrefix(trimmed, RegionRejectionKind) ||
+		strings.HasPrefix(trimmed, "Build 拒绝") {
+		return false
+	}
+	if quotaCooldownReason(trimmed) {
+		return true
+	}
+	if slices.ContainsFunc(quotaCooldownKinds, func(kind string) bool { return strings.HasPrefix(trimmed, kind) }) {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	for _, token := range []string{"quota", "rate_limit", "rate limit", "resource_exhausted", "too many requests", "429", "限额", "配额"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
 // planLimitBackoff 为没有恢复时间的套餐限额与短期限额按连续次数递增的冷却时长
 var planLimitBackoff = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour}
 

@@ -77,6 +77,9 @@ func (p *Plugin) handleModelForAuth(raw []byte) (any, error) {
 		}
 	}
 
+	if accID != "" && strings.HasSuffix(strings.ToLower(strings.TrimSpace(req.AuthID)), ".json") {
+		p.recordAccountAuthFileName(accID, req.AuthID)
+	}
 	models := p.collectCatalogModelsForAccount(accID)
 	if accID != "" {
 		p.setServedModelSignature(accID, modelCatalogSignature(models))

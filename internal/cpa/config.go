@@ -29,7 +29,7 @@ func expandTildePath(raw string) string {
 
 const (
 	PluginID      = "aistudio2api"
-	PluginVersion = "1.4.0"
+	PluginVersion = "1.4.1"
 	ProviderID    = "aistudio2api"
 )
 

@@ -42,9 +42,12 @@ type Plugin struct {
 	unhealthySyncMu sync.Mutex
 	unhealthySynced map[string]string
 	servedModelsMu  sync.Mutex
-	servedModelsSig map[string]string
-	authFileNames   map[string]string
-	bgWG            sync.WaitGroup
+	servedModelsSig  map[string]string
+	authFileNames    map[string]string
+	modelSyncMu      sync.Mutex
+	modelSyncPending map[string]struct{}
+	modelSyncActive  bool
+	bgWG             sync.WaitGroup
 	serviceStopped  atomic.Bool
 	shuttingDown    atomic.Bool
 	lastRegisterNs  atomic.Int64
@@ -63,14 +66,15 @@ type loginSessionState struct {
 func NewPlugin(hostCall HostCallFunc) *Plugin {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Plugin{
-		ctx:             ctx,
-		cancel:          cancel,
-		hostCall:        hostCall,
-		loginStates:     make(map[string]*loginSessionState),
-		accountExcluded: make(map[string][]string),
-		unhealthySynced: make(map[string]string),
-		servedModelsSig: make(map[string]string),
-		authFileNames:   make(map[string]string),
+		ctx:              ctx,
+		cancel:           cancel,
+		hostCall:         hostCall,
+		loginStates:      make(map[string]*loginSessionState),
+		accountExcluded:  make(map[string][]string),
+		unhealthySynced:  make(map[string]string),
+		servedModelsSig:  make(map[string]string),
+		authFileNames:    make(map[string]string),
+		modelSyncPending: make(map[string]struct{}),
 	}
 }
 
@@ -206,10 +210,11 @@ type rpcRegistration struct {
 }
 
 type rpcCapabilities struct {
-	ModelProvider          bool                         `json:"model_provider"`
-	AuthProvider           bool                         `json:"auth_provider"`
-	Scheduler              bool                         `json:"scheduler"`
-	ModelRouter            bool                         `json:"model_router"`
+	ModelProvider             bool                         `json:"model_provider"`
+	AuthProvider              bool                         `json:"auth_provider"`
+	Scheduler                 bool                         `json:"scheduler"`
+	SchedulerAcrossPriorities bool                         `json:"scheduler_across_priorities,omitempty"`
+	ModelRouter               bool                         `json:"model_router"`
 	Executor               bool                         `json:"executor"`
 	ExecutorModelScope     pluginapi.ExecutorModelScope `json:"executor_model_scope"`
 	ExecutorInputFormats   []string                     `json:"executor_input_formats,omitempty"`
@@ -518,10 +523,11 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 			},
 		},
 		Capabilities: rpcCapabilities{
-			ModelProvider:      true,
-			AuthProvider:       true,
-			Scheduler:          true,
-			ModelRouter:        true,
+			ModelProvider:             true,
+			AuthProvider:              true,
+			Scheduler:                 true,
+			SchedulerAcrossPriorities: true,
+			ModelRouter:               true,
 			Executor:           true,
 			ExecutorModelScope: pluginapi.ExecutorModelScopeOAuth,
 			ExecutorInputFormats: []string{

@@ -832,6 +832,7 @@ func mergeAuthPayloadAndMetadata(
 // onAccountModelsSynced is invoked when background WAA sync updates an account's model catalog.
 // When the resolved model catalog differs from what was last served to CLIProxyAPI via models.for_auth,
 // it refreshes the host auth file so CLIProxyAPI immediately reconciles the newly discovered models.
+// Notifications are coalesced per account so rapid background sync bursts cannot trigger reload storms.
 func (p *Plugin) onAccountModelsSynced(accountID string) {
 	if !boolOrDefault(p.Config().SyncAuthFiles, true) {
 		return
@@ -842,11 +843,50 @@ func (p *Plugin) onAccountModelsSynced(accountID string) {
 		return
 	}
 	ctx := p.ctx
+	key := strings.ToLower(strings.TrimSpace(accountID))
+	p.modelSyncMu.Lock()
+	if p.modelSyncPending == nil {
+		p.modelSyncPending = make(map[string]struct{})
+	}
+	p.modelSyncPending[key] = struct{}{}
+	if p.modelSyncActive {
+		p.modelSyncMu.Unlock()
+		p.mu.RUnlock()
+		return
+	}
+	p.modelSyncActive = true
 	p.bgWG.Add(1)
+	p.modelSyncMu.Unlock()
 	p.mu.RUnlock()
+
 	go func() {
 		defer p.bgWG.Done()
-		p.syncAccountModelsToHostAuth(ctx, accountID)
+		for {
+			p.modelSyncMu.Lock()
+			if len(p.modelSyncPending) == 0 || ctx.Err() != nil || p.shuttingDown.Load() || p.serviceStopped.Load() {
+				clear(p.modelSyncPending)
+				p.modelSyncActive = false
+				p.modelSyncMu.Unlock()
+				return
+			}
+			// If a wildcard ("") full-sync notification is queued, drain everything in one pass.
+			_, syncAll := p.modelSyncPending[""]
+			var batch []string
+			if syncAll {
+				batch = []string{""}
+			} else {
+				batch = make([]string, 0, len(p.modelSyncPending))
+				for id := range p.modelSyncPending {
+					batch = append(batch, id)
+				}
+			}
+			clear(p.modelSyncPending)
+			p.modelSyncMu.Unlock()
+
+			for _, id := range batch {
+				p.syncAccountModelsToHostAuth(ctx, id)
+			}
+		}
 	}()
 }
 

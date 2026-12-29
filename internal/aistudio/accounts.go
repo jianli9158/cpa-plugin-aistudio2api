@@ -291,12 +291,13 @@ type VideoResourceMetadata struct {
 }
 
 type accountRuntimeState struct {
-	Cooldowns          map[string]CooldownState   `json:"cooldowns,omitempty"`
-	Resources          map[string]ResourceBinding `json:"resources,omitempty"`
-	ModelAccess        map[string]ModelAccess     `json:"model_access,omitempty"`
-	BenefitTier        BenefitTier                `json:"benefit_tier,omitempty"`
-	CatalogFingerprint string                     `json:"catalog_fingerprint,omitempty"`
-	Proxy              string                     `json:"proxy,omitempty"`
+	Cooldowns                map[string]CooldownState   `json:"cooldowns,omitempty"`
+	Resources                map[string]ResourceBinding `json:"resources,omitempty"`
+	ModelAccess              map[string]ModelAccess     `json:"model_access,omitempty"`
+	BenefitTier              BenefitTier                `json:"benefit_tier,omitempty"`
+	CatalogFingerprint       string                     `json:"catalog_fingerprint,omitempty"`
+	CatalogSourceFingerprint string                     `json:"catalog_source_fingerprint,omitempty"`
+	Proxy                    string                     `json:"proxy,omitempty"`
 	// Restricted 是 Google 拒绝该账户使用 AI Studio 的原因与官网跳转页
 	Restricted string `json:"restricted,omitempty"`
 	// Assistant 是账户的 Build 写代码助手应用与其中可续接的对话
@@ -3003,13 +3004,15 @@ func (p *AccountPool) SetCatalog(accountID string, tier BenefitTier, models []Mo
 		catalogChanged := !firstCatalog && catalogEntriesChanged(account.Models, models)
 		runtimeChanged := runtimeState.CatalogFingerprint != fingerprint || runtimeState.BenefitTier != tier
 		persistedCatalogChanged := firstCatalog && runtimeState.CatalogFingerprint != fingerprint
-		if tierChanged || persistedCatalogChanged {
+		migratedCachedCatalog := firstCatalog && len(account.Models) > 0
+		if tierChanged || (persistedCatalogChanged && !migratedCachedCatalog) {
 			runtimeChanged = runtimeChanged || len(runtimeState.ModelAccess) > 0
 			clear(runtimeState.ModelAccess)
-		} else if !firstCatalog {
+		} else if !firstCatalog || persistedCatalogChanged {
+			entriesChanged := catalogChanged || (migratedCachedCatalog && catalogEntriesChanged(account.Models, models))
 			for modelID := range runtimeState.ModelAccess {
 				catalogModelID := modelAccessCatalogModelID(account.Models, models, modelID)
-				if modelCatalogEntryChanged(account.Models, models, catalogModelID) && catalogChanged {
+				if modelCatalogEntryChanged(account.Models, models, catalogModelID) && entriesChanged {
 					delete(runtimeState.ModelAccess, modelID)
 					runtimeChanged = true
 				}
@@ -4930,10 +4933,11 @@ type catalogCacheKey struct {
 
 // catalogCacheParse 是一份目录缓存的解析结果与目录指纹，once 保证同一键在一次载入中只解析一次
 type catalogCacheParse struct {
-	once        sync.Once
-	catalog     modelCatalog
-	fingerprint string
-	ok          bool
+	once              sync.Once
+	catalog           modelCatalog
+	fingerprint       string
+	sourceFingerprint string
+	ok                bool
 }
 
 // catalogParses 是一次载入中各账户共用的目录缓存解析结果
@@ -4968,14 +4972,20 @@ func (c *catalogParses) parse(key catalogCacheKey, listModels json.RawMessage) *
 		if err != nil {
 			return
 		}
-		parsed.catalog, parsed.fingerprint, parsed.ok = catalog, fingerprint, true
+		parsed.catalog = catalog
+		parsed.fingerprint = fingerprint
+		parsed.sourceFingerprint = accountCatalogSourceFingerprintNormalized(key.tier, raw)
+		parsed.ok = true
 	})
 	return parsed
 }
 
-// readCatalogCache 读取 catalog.json 并并入隐藏模型，无法读取或与 runtime-state 目录指纹不一致时返回零值
-// catalogs 非 nil 时按权益等级与原文摘要去重，使同内容目录在单次载入中只解析一次
+// readCatalogCache 读取 catalog.json 并并入隐藏模型；允许解码器跨版本升级时平滑迁移兼容的 ListModels 原文缓存。
+// catalogs 非 nil 时按权益等级与原文摘要去重，使同内容目录在单次载入中只解析一次。
 func readCatalogCache(filePath string, runtimeState accountRuntimeState, catalogs *catalogParses) (modelCatalog, accountCatalogCache) {
+	if runtimeState.CatalogFingerprint == "" && runtimeState.CatalogSourceFingerprint == "" {
+		return modelCatalog{}, accountCatalogCache{}
+	}
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return modelCatalog{}, accountCatalogCache{}
@@ -4988,7 +4998,23 @@ func readCatalogCache(filePath string, runtimeState accountRuntimeState, catalog
 		catalogs = newCatalogParses()
 	}
 	parsed := catalogs.parse(catalogCacheKey{tier: runtimeState.BenefitTier, sum: sha256.Sum256(cache.ListModels)}, cache.ListModels)
-	if !parsed.ok || parsed.fingerprint != runtimeState.CatalogFingerprint {
+	if !parsed.ok || len(parsed.catalog.models) == 0 {
+		return modelCatalog{}, accountCatalogCache{}
+	}
+	switch {
+	case parsed.fingerprint == runtimeState.CatalogFingerprint:
+		// Exact decoded-catalog match.
+	case runtimeState.CatalogSourceFingerprint != "":
+		// Verify against the raw ListModels source fingerprint so decoder upgrades
+		// (e.g. adding methods/capabilities to Live rows) never discard a valid cache.
+		if parsed.sourceFingerprint != runtimeState.CatalogSourceFingerprint {
+			return modelCatalog{}, accountCatalogCache{}
+		}
+	case runtimeState.CatalogFingerprint != "":
+		// Legacy cache created before CatalogSourceFingerprint existed: accept the
+		// validly decoded ListModels source and let the current decoder migrate it
+		// instead of dropping the entire catalog back to fallback defaults.
+	default:
 		return modelCatalog{}, accountCatalogCache{}
 	}
 	return parsed.catalog.withHidden(cache.HiddenModels), cache
@@ -5048,6 +5074,7 @@ func (p *AccountPool) SaveCatalogCache(accountID string, source json.RawMessage)
 		return nil
 	}
 	filePath := filepath.Join(account.Directory, catalogCacheName)
+	tier := account.BenefitTier
 	buildModels := account.buildModels
 	hiddenModels := account.hiddenModels
 	hiddenDiscovered := account.hiddenDiscovered
@@ -5072,7 +5099,19 @@ func (p *AccountPool) SaveCatalogCache(accountID string, source json.RawMessage)
 	if err != nil {
 		return fmt.Errorf("编码 %s: %w", catalogCacheName, err)
 	}
-	return atomicWriteExistingDirFile(filePath, data, 0o600)
+	if err := atomicWriteExistingDirFile(filePath, data, 0o600); err != nil {
+		return err
+	}
+	if sourceFingerprint := accountCatalogSourceFingerprint(tier, source); sourceFingerprint != "" {
+		_, _ = p.updateRuntime(accountID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+			if runtimeState.CatalogSourceFingerprint == sourceFingerprint {
+				return false, nil, nil
+			}
+			runtimeState.CatalogSourceFingerprint = sourceFingerprint
+			return true, nil, nil
+		})
+	}
+	return nil
 }
 
 // cachedBenefitTiers 返回已载入模型目录的账户的权益等级
@@ -5617,14 +5656,15 @@ func (p *AccountPool) refreshSelectionRuntimes(ctx context.Context, selection Ac
 
 func cloneRuntime(value accountRuntimeState) accountRuntimeState {
 	result := accountRuntimeState{
-		Cooldowns:          make(map[string]CooldownState, len(value.Cooldowns)),
-		Resources:          make(map[string]ResourceBinding, len(value.Resources)),
-		ModelAccess:        make(map[string]ModelAccess, len(value.ModelAccess)),
-		BenefitTier:        value.BenefitTier,
-		CatalogFingerprint: value.CatalogFingerprint,
-		Proxy:              value.Proxy,
-		Restricted:         value.Restricted,
-		Drive:              value.Drive,
+		Cooldowns:                make(map[string]CooldownState, len(value.Cooldowns)),
+		Resources:                make(map[string]ResourceBinding, len(value.Resources)),
+		ModelAccess:              make(map[string]ModelAccess, len(value.ModelAccess)),
+		BenefitTier:              value.BenefitTier,
+		CatalogFingerprint:       value.CatalogFingerprint,
+		CatalogSourceFingerprint: value.CatalogSourceFingerprint,
+		Proxy:                    value.Proxy,
+		Restricted:               value.Restricted,
+		Drive:                    value.Drive,
 	}
 	if value.Assistant != nil {
 		applet := *value.Assistant
@@ -5661,6 +5701,33 @@ func accountCatalogFingerprint(tier BenefitTier, models []Model) (string, error)
 		return "", fmt.Errorf("编码账户模型目录指纹: %w", err)
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
+// accountCatalogSourceFingerprint 返回权益等级与原始 ListModels 响应的规范化摘要，跨解码器版本稳定
+func accountCatalogSourceFingerprint(tier BenefitTier, listModels json.RawMessage) string {
+	if len(listModels) == 0 {
+		return ""
+	}
+	raw, err := io.ReadAll(newSparseJSONReader(bytes.NewReader(listModels)))
+	if err != nil {
+		return ""
+	}
+	return accountCatalogSourceFingerprintNormalized(tier, raw)
+}
+
+func accountCatalogSourceFingerprintNormalized(tier BenefitTier, normalized []byte) string {
+	if len(normalized) == 0 {
+		return ""
+	}
+	sum := sha256.New()
+	_, _ = fmt.Fprintf(sum, "%d\x00", tier)
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, normalized); err == nil {
+		_, _ = sum.Write(compact.Bytes())
+	} else {
+		_, _ = sum.Write(bytes.TrimSpace(normalized))
+	}
+	return fmt.Sprintf("%x", sum.Sum(nil))
 }
 
 // quotaHeadroomLocked 返回回退选号的额度余量（有效拒绝记录的最小字节数，无记录为 MaxInt64），调用方须持有 mu
