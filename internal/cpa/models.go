@@ -2,6 +2,8 @@ package cpa
 
 import (
 	"encoding/json"
+	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -76,11 +78,82 @@ func (p *Plugin) handleModelForAuth(raw []byte) (any, error) {
 	}
 
 	models := p.collectCatalogModelsForAccount(accID)
+	if accID != "" {
+		p.setServedModelSignature(accID, modelCatalogSignature(models))
+	}
 	return pluginapi.ModelResponse{
 		Provider:   ProviderID,
 		Models:     models,
 		AuthUpdate: authUpdate,
 	}, nil
+}
+
+func modelCatalogSignature(models []pluginapi.ModelInfo) string {
+	if len(models) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(models))
+	ids := make([]string, 0, len(models))
+	for _, m := range models {
+		id := strings.ToLower(strings.TrimSpace(m.ID))
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
+}
+
+func (p *Plugin) servedModelSignature(accountID string) string {
+	key := strings.ToLower(strings.TrimSpace(accountID))
+	if key == "" {
+		return ""
+	}
+	p.servedModelsMu.Lock()
+	defer p.servedModelsMu.Unlock()
+	return p.servedModelsSig[key]
+}
+
+func (p *Plugin) setServedModelSignature(accountID, sig string) {
+	key := strings.ToLower(strings.TrimSpace(accountID))
+	if key == "" {
+		return
+	}
+	p.servedModelsMu.Lock()
+	if p.servedModelsSig == nil {
+		p.servedModelsSig = make(map[string]string)
+	}
+	p.servedModelsSig[key] = sig
+	p.servedModelsMu.Unlock()
+}
+
+func (p *Plugin) recordAccountAuthFileName(accountID, fileName string) {
+	key := strings.ToLower(strings.TrimSpace(accountID))
+	base := strings.TrimSpace(filepath.Base(strings.TrimSpace(fileName)))
+	if key == "" || base == "" || base == "." || base == string(filepath.Separator) {
+		return
+	}
+	p.servedModelsMu.Lock()
+	if p.authFileNames == nil {
+		p.authFileNames = make(map[string]string)
+	}
+	p.authFileNames[key] = base
+	p.servedModelsMu.Unlock()
+}
+
+func (p *Plugin) accountAuthFileName(accountID string) string {
+	key := strings.ToLower(strings.TrimSpace(accountID))
+	if key == "" {
+		return ""
+	}
+	p.servedModelsMu.Lock()
+	defer p.servedModelsMu.Unlock()
+	return p.authFileNames[key]
 }
 
 func hasAIStudioProvider(providers []string) bool {
@@ -418,7 +491,7 @@ func (p *Plugin) collectRawCatalogModels(accountID string) []aistudio.Model {
 	rt, err := p.Runtime()
 	if err == nil {
 		if accountID != "" {
-			if acc, ok := rt.Pool().AccountByID(accountID); ok && acc != nil && len(acc.Models) > 0 {
+			if acc, ok := rt.Pool().AccountSnapshotByID(accountID); ok && len(acc.Models) > 0 {
 				models := filterVisibleModels(acc.Models, allowAssistant, hidden)
 				if rt.Pool().BuildEnabled() {
 					if cached := filterVisibleModels(rt.CachedModels(), allowAssistant, hidden); len(cached) > 0 {

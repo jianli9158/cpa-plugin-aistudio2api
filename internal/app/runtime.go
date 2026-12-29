@@ -588,6 +588,7 @@ func (service *trackedService) applyUpstreamChannels(channels []string) {
 			service.applyCachedModelCatalog()
 			service.modelSyncMu.Unlock()
 			service.publishModelAccess()
+			service.requests.notifyAccountModelsSynced("")
 		}
 	}()
 }
@@ -602,12 +603,16 @@ func (service *trackedService) applyDiscoverHiddenModels(enabled bool) {
 		return
 	}
 	if !enabled {
-		if service.pooled != nil && service.pooled.ClearHiddenModels() > 0 {
+		cleared := service.pooled != nil && service.pooled.ClearHiddenModels() > 0
+		if cleared {
 			service.modelSyncMu.Lock()
 			service.applyCachedModelCatalog()
 			service.modelSyncMu.Unlock()
 		}
 		service.publishModelAccess()
+		if cleared {
+			service.requests.notifyAccountModelsSynced("")
+		}
 		return
 	}
 	service.lifecycleMu.Lock()
@@ -631,6 +636,7 @@ func (service *trackedService) applyDiscoverHiddenModels(enabled bool) {
 				service.applyCachedModelCatalog()
 				service.modelSyncMu.Unlock()
 				service.publishModelAccess()
+				service.requests.notifyAccountModelsSynced(result.accountID)
 			}
 		}
 	}()
@@ -1222,6 +1228,7 @@ func (service *trackedService) startModelCatalogRefresh(ctx context.Context) (<-
 			if ctx.Err() == nil {
 				service.applyCachedModelCatalog()
 				service.publishModelAccess()
+				service.requests.notifyAccountModelsSynced(result.accountID)
 			}
 			if !firstReady && ctx.Err() == nil {
 				ready <- nil
@@ -1386,6 +1393,9 @@ func (service *trackedService) syncAccountModels(ctx context.Context, accountID 
 	service.modelSyncMu.Lock()
 	service.applyCachedModelCatalog()
 	service.modelSyncMu.Unlock()
+	if err == nil && len(models) > 0 {
+		service.requests.notifyAccountModelsSynced(accountID)
+	}
 	return models, err
 }
 
@@ -1405,6 +1415,9 @@ func (service *trackedService) verifyAccount(ctx context.Context, accountID stri
 	service.applyCachedModelCatalog()
 	service.modelSyncMu.Unlock()
 	service.publishModelAccess()
+	if err == nil {
+		service.requests.notifyAccountModelsSynced(accountID)
+	}
 	return err
 }
 
@@ -1708,6 +1721,7 @@ func (service *trackedService) retryAccountModelCatalogs(ctx context.Context) bo
 		if !result.skipped && result.err == nil && len(result.models) > 0 {
 			service.applyCachedModelCatalog()
 			service.publishModelAccess()
+			service.requests.notifyAccountModelsSynced(result.accountID)
 			service.requests.log(result.accountID, "INFO", "模型目录已更新", "models", len(result.models))
 		}
 	}

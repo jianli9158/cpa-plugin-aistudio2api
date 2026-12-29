@@ -206,6 +206,13 @@ func (p *Plugin) parseAndSyncAuthPayload(ctx context.Context, fileName string, r
 		disabled = !imported.Enabled
 	}
 
+	if rtErr == nil && imported.ID != "" && !disabled && !serviceStopped && boolOrDefault(p.Config().AutoStart, true) {
+		p.startRuntimeAsync(rt)
+	}
+	if accountID != "" && strings.TrimSpace(fileName) != "" {
+		p.recordAccountAuthFileName(accountID, fileName)
+	}
+
 	label := strings.TrimSpace(payload.Label)
 	if label == "" {
 		label = accountID
@@ -300,7 +307,7 @@ func (p *Plugin) upsertAccountInRuntime(
 		return api.AdminAccount{}, err
 	}
 	if accountID != "" && !forceUpdate {
-		if existing, ok := rt.Pool().AccountByID(accountID); ok && existing != nil &&
+		if existing, ok := rt.Pool().AccountSnapshotByID(accountID); ok &&
 			(existing.State != aistudio.AccountAuthRequired || sameCoreAuthCookies(existing.StorageState, state)) {
 			accounts, _ := rt.Admin.Accounts(ctx)
 			for _, acc := range accounts {
@@ -578,7 +585,7 @@ func (p *Plugin) handleAuthRefresh(raw []byte) (any, error) {
 		}, nil
 	}
 
-	if existing, ok := rt.Pool().AccountByID(accountID); !ok || existing == nil || existing.State != aistudio.AccountAuthRequired {
+	if existing, ok := rt.Pool().AccountSnapshotByID(accountID); !ok || existing.State != aistudio.AccountAuthRequired {
 		_, _ = rt.RefreshAccountModels(ctx, accountID)
 	}
 	accounts, _ := rt.Admin.Accounts(ctx)
@@ -636,12 +643,16 @@ func (p *Plugin) buildAuthDataForAccountWithExisting(
 ) (pluginapi.AuthData, error) {
 	accountID := strings.ToLower(strings.TrimSpace(acc.ID))
 	fileName := fmt.Sprintf("aistudio2api-%s.json", sanitizeFileComponent(accountID))
+	if remembered := p.accountAuthFileName(accountID); remembered != "" {
+		fileName = remembered
+	}
 	serviceStopped := p.serviceStopped.Load()
 	disabled := !acc.Enabled ||
 		acc.State == string(aistudio.AccountRestricted) ||
 		acc.State == string(aistudio.AccountAuthRequired) ||
 		serviceStopped
 
+	nowUTC := time.Now().UTC()
 	payload := AuthFilePayload{
 		Type:           ProviderID,
 		Provider:       ProviderID,
@@ -655,10 +666,10 @@ func (p *Plugin) buildAuthDataForAccountWithExisting(
 		Timezone:       acc.Timezone,
 		Tier:           string(acc.BenefitTier),
 		State:          string(acc.State),
-		UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
+		UpdatedAt:      nowUTC.Format(time.RFC3339Nano),
 	}
 
-	if poolAcc, ok := rt.Pool().AccountByID(accountID); ok && poolAcc != nil && poolAcc.Directory != "" {
+	if poolAcc, ok := rt.Pool().AccountSnapshotByID(accountID); ok && poolAcc.Directory != "" {
 		statePath := filepath.Join(poolAcc.Directory, "storage-state.json")
 		if rawState, err := os.ReadFile(statePath); err == nil {
 			var st aistudio.StorageState
@@ -671,6 +682,14 @@ func (p *Plugin) buildAuthDataForAccountWithExisting(
 	var diskBytes []byte
 	if boolOrDefault(p.Config().SyncAuthFiles, true) {
 		diskBytes = p.readExistingHostAuthFile(fileName)
+		if len(diskBytes) > 0 {
+			var diskDoc struct {
+				UpdatedAt string `json:"updated_at"`
+			}
+			if json.Unmarshal(diskBytes, &diskDoc) == nil && diskDoc.UpdatedAt == payload.UpdatedAt {
+				payload.UpdatedAt = nowUTC.Add(time.Millisecond).Format(time.RFC3339Nano)
+			}
+		}
 	}
 	storageBytes, metadata, prefix, proxyURL := mergeAuthPayloadAndMetadata(payload, existingMeta, existingAttrs, diskBytes, existingJSON)
 	if len(storageBytes) == 0 {
@@ -808,6 +827,72 @@ func mergeAuthPayloadAndMetadata(
 		}
 	}
 	return storageBytes, metadata, prefix, proxyURL
+}
+
+// onAccountModelsSynced is invoked when background WAA sync updates an account's model catalog.
+// When the resolved model catalog differs from what was last served to CLIProxyAPI via models.for_auth,
+// it refreshes the host auth file so CLIProxyAPI immediately reconciles the newly discovered models.
+func (p *Plugin) onAccountModelsSynced(accountID string) {
+	if !boolOrDefault(p.Config().SyncAuthFiles, true) {
+		return
+	}
+	p.mu.RLock()
+	if p.shuttingDown.Load() || p.serviceStopped.Load() || p.ctx == nil || p.ctx.Err() != nil {
+		p.mu.RUnlock()
+		return
+	}
+	ctx := p.ctx
+	p.bgWG.Add(1)
+	p.mu.RUnlock()
+	go func() {
+		defer p.bgWG.Done()
+		p.syncAccountModelsToHostAuth(ctx, accountID)
+	}()
+}
+
+func (p *Plugin) syncAccountModelsToHostAuth(ctx context.Context, accountID string) {
+	if ctx.Err() != nil || p.shuttingDown.Load() || p.serviceStopped.Load() {
+		return
+	}
+	if !boolOrDefault(p.Config().SyncAuthFiles, true) {
+		return
+	}
+	rt, err := p.Runtime()
+	if err != nil || rt == nil {
+		return
+	}
+	accounts, err := rt.Admin.Accounts(ctx)
+	if err != nil {
+		return
+	}
+	target := strings.ToLower(strings.TrimSpace(accountID))
+	for _, acc := range accounts {
+		if ctx.Err() != nil || p.shuttingDown.Load() || p.serviceStopped.Load() {
+			return
+		}
+		accKey := strings.ToLower(strings.TrimSpace(acc.ID))
+		if accKey == "" || (target != "" && accKey != target) {
+			continue
+		}
+		if !acc.Enabled || acc.State == string(aistudio.AccountRestricted) || acc.State == string(aistudio.AccountAuthRequired) {
+			continue
+		}
+		models := p.collectCatalogModelsForAccount(accKey)
+		sig := modelCatalogSignature(models)
+		if sig == "" || p.servedModelSignature(accKey) == sig {
+			continue
+		}
+		fileName := fmt.Sprintf("aistudio2api-%s.json", sanitizeFileComponent(accKey))
+		if remembered := p.accountAuthFileName(accKey); remembered != "" {
+			fileName = remembered
+		}
+		if len(p.readExistingHostAuthFile(fileName)) == 0 && !p.hasHostCall() {
+			continue
+		}
+		if err := p.SyncAccountToHostAuth("", acc); err == nil {
+			p.setServedModelSignature(accKey, sig)
+		}
+	}
 }
 
 func (p *Plugin) SyncAccountToHostAuth(callbackID string, acc api.AdminAccount) error {
@@ -978,8 +1063,8 @@ func (p *Plugin) syncDegradedAccountIfChanged(callbackID string, rt *app.PluginR
 	if accountID == "" || rt == nil || rt.Pool() == nil || !boolOrDefault(p.Config().SyncAuthFiles, true) {
 		return
 	}
-	poolAcc, ok := rt.Pool().AccountByID(accountID)
-	if !ok || poolAcc == nil {
+	poolAcc, ok := rt.Pool().AccountSnapshotByID(accountID)
+	if !ok {
 		return
 	}
 	curState := string(poolAcc.State)

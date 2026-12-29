@@ -25,6 +25,7 @@ import (
 func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
 	var hostCallsMu sync.Mutex
 	var hostCalls []string
 	p := cpa.NewPlugin(func(method string, payload []byte) ([]byte, error) {
@@ -438,6 +439,7 @@ func TestDefaultUpstreamChannelsAndStreamedCallUnaryFallback(t *testing.T) {
 func TestExcludedModelsAndAliasPreservation(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
 	_ = os.MkdirAll(filepath.Join(tmpDir, ".cli-proxy-api"), 0o700)
 	accDir := filepath.Join(tmpDir, "accounts", "test@example.com")
 	_ = os.MkdirAll(accDir, 0o700)
@@ -527,6 +529,12 @@ func TestExcludedModelsAndAliasPreservation(t *testing.T) {
 
 func TestProxyPasswordPreservationExecutorGuardAndCustomAuthDir(t *testing.T) {
 	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+	fallbackAuthDir := filepath.Join(tmpDir, ".cli-proxy-api")
+	if err := os.MkdirAll(fallbackAuthDir, 0o700); err != nil {
+		t.Fatalf("mkdir fallback auth dir: %v", err)
+	}
 	dataDir := filepath.Join(tmpDir, "data")
 	customAuthDir := filepath.Join(tmpDir, "custom-host-auths")
 	if err := os.MkdirAll(customAuthDir, 0o700); err != nil {
@@ -551,6 +559,10 @@ func TestProxyPasswordPreservationExecutorGuardAndCustomAuthDir(t *testing.T) {
 	})
 	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
 		t.Fatalf("plugin.register failed: %v", err)
+	}
+	// plugin.register must NOT write into fallback ~/.cli-proxy-api before Host.AuthDir is received.
+	if _, err := os.Stat(filepath.Join(fallbackAuthDir, "aistudio2api-proxyuser@gmail.com.json")); !os.IsNotExist(err) {
+		t.Fatalf("plugin.register unexpectedly wrote into fallback ~/.cli-proxy-api before Host.AuthDir was reported")
 	}
 
 	// 1. Report custom Host.AuthDir via static models call
@@ -1216,19 +1228,25 @@ func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T)
 		t.Fatalf("expected handled enabled auth on initial parse, got %+v", parsed)
 	}
 
-	poolAcc, ok := rt.Pool().AccountByID("user@example.com")
-	if !ok || poolAcc == nil {
-		t.Fatal("expected account in pool")
+	poolState := func() aistudio.AccountState {
+		t.Helper()
+		snap, ok := rt.Pool().AccountSnapshotByID("user@example.com")
+		if !ok {
+			t.Fatal("expected account in pool")
+		}
+		return snap.State
 	}
-	poolAcc.State = aistudio.AccountAuthRequired
+	if err := rt.Pool().MarkAuthRequired("user@example.com", "expired"); err != nil {
+		t.Fatalf("MarkAuthRequired failed: %v", err)
+	}
 
 	// Re-parsing the same dead cookies must preserve AccountAuthRequired and keep host auth disabled.
 	res, err = p.HandleMethod(pluginabi.MethodAuthParse, makeAuthParseReq("old-sapisid"))
 	if err != nil {
 		t.Fatalf("stale auth.parse failed: %v", err)
 	}
-	if poolAcc.State != aistudio.AccountAuthRequired {
-		t.Fatalf("expected AccountAuthRequired preserved for identical cookies, got %s", poolAcc.State)
+	if st := poolState(); st != aistudio.AccountAuthRequired {
+		t.Fatalf("expected AccountAuthRequired preserved for identical cookies, got %s", st)
 	}
 	if staleParsed := res.(pluginapi.AuthParseResponse); !staleParsed.Auth.Disabled {
 		t.Fatalf("expected host auth disabled while AccountAuthRequired, got %+v", staleParsed.Auth)
@@ -1243,8 +1261,8 @@ func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T)
 	if err != nil {
 		t.Fatalf("auth.refresh failed: %v", err)
 	}
-	if refreshed := refreshRes.(pluginapi.AuthRefreshResponse); !refreshed.Auth.Disabled || poolAcc.State != aistudio.AccountAuthRequired {
-		t.Fatalf("expected disabled auth and AccountAuthRequired during auth.refresh, got %+v state=%s", refreshed.Auth, poolAcc.State)
+	if refreshed := refreshRes.(pluginapi.AuthRefreshResponse); !refreshed.Auth.Disabled || poolState() != aistudio.AccountAuthRequired {
+		t.Fatalf("expected disabled auth and AccountAuthRequired during auth.refresh, got %+v state=%s", refreshed.Auth, poolState())
 	}
 
 	// Updating cookies via auth.parse must re-import and clear AccountAuthRequired.
@@ -1252,8 +1270,8 @@ func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T)
 	if err != nil {
 		t.Fatalf("fresh auth.parse failed: %v", err)
 	}
-	if poolAcc.State == aistudio.AccountAuthRequired {
-		t.Fatalf("expected fresh cookies to clear AccountAuthRequired, got %s", poolAcc.State)
+	if st := poolState(); st == aistudio.AccountAuthRequired {
+		t.Fatalf("expected fresh cookies to clear AccountAuthRequired, got %s", st)
 	}
 }
 
@@ -1358,9 +1376,13 @@ func TestManagementAccountStateRestoreAndAuthSync(t *testing.T) {
 		return mres, out.Account
 	}
 
-	poolAcc, ok := rt.Pool().AccountByID("restore@example.com")
-	if !ok || poolAcc == nil {
-		t.Fatal("expected restore@example.com in pool")
+	poolState := func() aistudio.AccountState {
+		t.Helper()
+		snap, ok := rt.Pool().AccountSnapshotByID("restore@example.com")
+		if !ok {
+			t.Fatal("expected restore@example.com in pool")
+		}
+		return snap.State
 	}
 	isReadyOrSyncing := func(state string) bool {
 		return state == string(aistudio.AccountReady) || state == "busy"
@@ -1368,8 +1390,8 @@ func TestManagementAccountStateRestoreAndAuthSync(t *testing.T) {
 
 	// Restore restricted -> ready: clears restriction, syncs host auth disabled=false, restores pinning.
 	res, acc := callState("ready")
-	if res.StatusCode != http.StatusOK || !acc.Enabled || !isReadyOrSyncing(acc.State) || poolAcc.State != aistudio.AccountReady {
-		t.Fatalf("expected restored ready account, status=%d acc=%+v poolState=%s body=%s", res.StatusCode, acc, poolAcc.State, string(res.Body))
+	if res.StatusCode != http.StatusOK || !acc.Enabled || !isReadyOrSyncing(acc.State) || poolState() != aistudio.AccountReady {
+		t.Fatalf("expected restored ready account, status=%d acc=%+v poolState=%s body=%s", res.StatusCode, acc, poolState(), string(res.Body))
 	}
 	checkHostDisabled(false)
 	if !p.ShouldPinExecutorAccount(t.Context(), rt, "restore@example.com", "gemini-3.8-flash") {
@@ -1385,8 +1407,8 @@ func TestManagementAccountStateRestoreAndAuthSync(t *testing.T) {
 
 	// Re-enable & restore via accounts/state -> ready.
 	res, acc = callState("ready")
-	if res.StatusCode != http.StatusOK || !acc.Enabled || !isReadyOrSyncing(acc.State) || poolAcc.State != aistudio.AccountReady {
-		t.Fatalf("expected re-enabled ready account, status=%d acc=%+v poolState=%s body=%s", res.StatusCode, acc, poolAcc.State, string(res.Body))
+	if res.StatusCode != http.StatusOK || !acc.Enabled || !isReadyOrSyncing(acc.State) || poolState() != aistudio.AccountReady {
+		t.Fatalf("expected re-enabled ready account, status=%d acc=%+v poolState=%s body=%s", res.StatusCode, acc, poolState(), string(res.Body))
 	}
 	checkHostDisabled(false)
 	// Invalid state must return 400.
@@ -1692,8 +1714,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.3.9" {
-		t.Fatalf("expected plugin version 1.3.9, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.3.10" {
+		t.Fatalf("expected plugin version 1.3.10, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -1972,6 +1994,8 @@ func TestCamoufoxLoginBrowserDetectionStatusAndHotReload(t *testing.T) {
 
 func TestAuditFixesUnprefixedRouteZeroAccountAndNoteProxyPreservation(t *testing.T) {
 	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
 	dataDir := filepath.Join(tmpDir, "data")
 	p := cpa.NewPlugin(nil)
 	defer func() {

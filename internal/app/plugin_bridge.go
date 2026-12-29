@@ -419,3 +419,16 @@ func (rt *PluginRuntime) SetLogHook(fn func(api.AdminLog)) {
 	}
 	rt.Manager.requests.logHook.Store(&fn)
 }
+
+// SetAccountModelsSyncedHook installs or clears a callback invoked when an account's model catalog finishes syncing.
+// Passing an empty accountID signals that multiple accounts may have updated catalogs.
+func (rt *PluginRuntime) SetAccountModelsSyncedHook(fn func(accountID string)) {
+	if rt == nil || rt.Manager == nil || rt.Manager.requests == nil {
+		return
+	}
+	if fn == nil {
+		rt.Manager.requests.modelsSyncedHook.Store(nil)
+		return
+	}
+	rt.Manager.requests.modelsSyncedHook.Store(&fn)
+}

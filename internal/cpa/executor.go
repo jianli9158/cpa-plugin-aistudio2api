@@ -60,7 +60,7 @@ func (p *Plugin) prepareExecutionContext(
 	accountID := extractAccountIDFromAuth(nil, authMetadata, authAttributes)
 	needUpsert := true
 	if accountID != "" && rt.Pool() != nil {
-		if existing, ok := rt.Pool().AccountByID(accountID); ok && existing != nil && existing.State != aistudio.AccountAuthRequired {
+		if existing, ok := rt.Pool().AccountSnapshotByID(accountID); ok && existing.State != aistudio.AccountAuthRequired {
 			needUpsert = false
 		}
 	}
@@ -83,7 +83,7 @@ func (p *Plugin) prepareExecutionContext(
 
 	reqCtx := baseCtx
 	if accountID != "" && p.ShouldPinExecutorAccount(baseCtx, rt, accountID, targetModel) {
-		if acc, ok := rt.Pool().AccountByID(accountID); ok && acc != nil {
+		if acc, ok := rt.Pool().AccountSnapshotByID(accountID); ok {
 			reqCtx = app.ContextWithPinnedAccountID(reqCtx, acc.ID)
 		}
 	}
@@ -102,8 +102,8 @@ func (p *Plugin) ShouldPinExecutorAccount(
 	if !boolOrDefault(p.Config().PinExecutorAccount, true) || rt == nil || rt.Pool() == nil {
 		return false
 	}
-	acc, ok := rt.Pool().AccountByID(strings.ToLower(strings.TrimSpace(accountID)))
-	if !ok || acc == nil || !acc.Config.Enabled {
+	acc, ok := rt.Pool().AccountSnapshotByID(strings.ToLower(strings.TrimSpace(accountID)))
+	if !ok || !acc.Config.Enabled {
 		return false
 	}
 	switch acc.State {

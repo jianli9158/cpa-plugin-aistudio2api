@@ -41,6 +41,10 @@ type Plugin struct {
 	chromeLogin     sync.Mutex
 	unhealthySyncMu sync.Mutex
 	unhealthySynced map[string]string
+	servedModelsMu  sync.Mutex
+	servedModelsSig map[string]string
+	authFileNames   map[string]string
+	bgWG            sync.WaitGroup
 	serviceStopped  atomic.Bool
 	shuttingDown    atomic.Bool
 	lastRegisterNs  atomic.Int64
@@ -65,6 +69,8 @@ func NewPlugin(hostCall HostCallFunc) *Plugin {
 		loginStates:     make(map[string]*loginSessionState),
 		accountExcluded: make(map[string][]string),
 		unhealthySynced: make(map[string]string),
+		servedModelsSig: make(map[string]string),
+		authFileNames:   make(map[string]string),
 	}
 }
 
@@ -134,6 +140,7 @@ func (p *Plugin) Runtime() (*app.PluginRuntime, error) {
 		return nil, err
 	}
 	rt.SetLogHook(p.forwardRuntimeLogToHost)
+	rt.SetAccountModelsSyncedHook(p.onAccountModelsSynced)
 	p.runtime = rt
 	return rt, nil
 }
@@ -161,8 +168,18 @@ func (p *Plugin) startRuntimeAsync(rt *app.PluginRuntime) {
 	if rt == nil {
 		return
 	}
-	ctx := p.pluginCtx()
-	go func() { _ = rt.EnsureRunning(ctx) }()
+	p.mu.RLock()
+	if p.shuttingDown.Load() || p.serviceStopped.Load() || p.ctx == nil || p.ctx.Err() != nil {
+		p.mu.RUnlock()
+		return
+	}
+	ctx := p.ctx
+	p.bgWG.Add(1)
+	p.mu.RUnlock()
+	go func() {
+		defer p.bgWG.Done()
+		_ = rt.EnsureRunning(ctx)
+	}()
 }
 
 func (p *Plugin) cachedModelMappings() []config.ModelAlias {
@@ -543,8 +560,8 @@ func (p *Plugin) applyConfig(configYAML []byte, isReload bool) error {
 	if err != nil {
 		return err
 	}
-	p.shuttingDown.Store(false)
 	p.mu.Lock()
+	p.shuttingDown.Store(false)
 	p.pluginCfg = pcfg
 	p.appCfg = cfg
 	p.modelMappings, _ = config.ParseModelMapping(cfg.ModelMapping)
@@ -561,12 +578,13 @@ func (p *Plugin) applyConfig(configYAML []byte, isReload bool) error {
 			return rtErr
 		}
 		rt.SetLogHook(p.forwardRuntimeLogToHost)
+		rt.SetAccountModelsSyncedHook(p.onAccountModelsSynced)
 		p.runtime = rt
 	} else {
 		rt.ApplyLiveConfig(cfg)
 	}
 	p.mu.Unlock()
-	if boolOrDefault(pcfg.SyncAuthFiles, true) && rt != nil && !p.serviceStopped.Load() {
+	if isReload && boolOrDefault(pcfg.SyncAuthFiles, true) && rt != nil && !p.serviceStopped.Load() {
 		p.setHostAuthFilesDisabled(rt, false)
 	}
 	return nil
@@ -588,9 +606,9 @@ func (p *Plugin) handleQuiesce() (any, error) {
 }
 
 func (p *Plugin) handleShutdown() (any, error) {
+	p.mu.Lock()
 	p.shuttingDown.Store(true)
 	p.serviceStopped.Store(true)
-	p.mu.Lock()
 	rt := p.runtime
 	syncAuth := boolOrDefault(p.pluginCfg.SyncAuthFiles, true)
 	p.runtime = nil
@@ -600,6 +618,9 @@ func (p *Plugin) handleShutdown() (any, error) {
 	cancel := p.cancel
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	p.loginStateMu.Lock()
 	clear(p.loginStates)
 	p.loginStateMu.Unlock()
@@ -612,16 +633,19 @@ func (p *Plugin) handleShutdown() (any, error) {
 	p.unhealthySyncMu.Lock()
 	clear(p.unhealthySynced)
 	p.unhealthySyncMu.Unlock()
+	p.servedModelsMu.Lock()
+	clear(p.servedModelsSig)
+	clear(p.authFileNames)
+	p.servedModelsMu.Unlock()
 	if syncAuth && rt != nil {
 		p.setHostAuthFilesDisabled(rt, true)
 	}
 	if rt != nil {
+		rt.SetAccountModelsSyncedHook(nil)
 		_ = rt.Close()
 	}
+	p.bgWG.Wait()
 	mozjs.ClearStencilCache()
-	if cancel != nil {
-		cancel()
-	}
 	return struct{}{}, nil
 }
 

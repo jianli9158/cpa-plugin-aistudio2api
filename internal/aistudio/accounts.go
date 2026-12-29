@@ -5837,6 +5837,54 @@ func (p *AccountPool) AccountByID(accountID string) (*Account, bool) {
 	return nil, false
 }
 
+// AccountSnapshot is a lock-free, race-free value snapshot of an Account in the pool.
+type AccountSnapshot struct {
+	ID           string
+	Directory    string
+	Config       AccountConfig
+	State        AccountState
+	StorageState StorageState
+	Models       []Model
+	BenefitTier  BenefitTier
+}
+
+// AccountSnapshotByID returns a race-free value snapshot of the matching Account in the pool.
+func (p *AccountPool) AccountSnapshotByID(accountID string) (AccountSnapshot, bool) {
+	if p == nil {
+		return AccountSnapshot{}, false
+	}
+	key := strings.ToLower(strings.TrimSpace(accountID))
+	if key == "" {
+		return AccountSnapshot{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	acc := p.byID[key]
+	if acc == nil {
+		for id, candidate := range p.byID {
+			if strings.EqualFold(id, key) && candidate != nil {
+				acc = candidate
+				break
+			}
+		}
+	}
+	if acc == nil {
+		return AccountSnapshot{}, false
+	}
+	return AccountSnapshot{
+		ID:        acc.ID,
+		Directory: acc.Directory,
+		Config:    acc.Config,
+		State:     acc.State,
+		StorageState: StorageState{
+			Cookies: slices.Clone(acc.StorageState.Cookies),
+			Origins: slices.Clone(acc.StorageState.Origins),
+		},
+		Models:      slices.Clone(acc.Models),
+		BenefitTier: acc.BenefitTier,
+	}, true
+}
+
 // AccountCoolingDown 判断指定账户对给定模型（或全账户作用域）当前是否处于冷却中
 func (p *AccountPool) AccountCoolingDown(accountID string, modelID string) bool {
 	if p == nil {

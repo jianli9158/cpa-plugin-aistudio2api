@@ -25,8 +25,9 @@ type requestRegistry struct {
 	subscribers   map[*eventSubscriber]struct{}
 	console       chan api.AdminLog
 	consoleClosed bool
-	consoleDone   chan struct{}
-	logHook       atomic.Pointer[func(api.AdminLog)]
+	consoleDone      chan struct{}
+	logHook          atomic.Pointer[func(api.AdminLog)]
+	modelsSyncedHook atomic.Pointer[func(string)]
 	// firstEvents 是各模型与通道近期原请求的首事件等待，生成服务重启后保留
 	firstEvents *firstEventStats
 	// accountsPublishMu 串行化管理端账户快照的读取与发布
@@ -549,4 +550,14 @@ func (registry *requestRegistry) publishAccounts(pool *aistudio.AccountPool, sto
 	registry.accountsPublishMu.Lock()
 	defer registry.accountsPublishMu.Unlock()
 	registry.publish(api.AdminEvent{Type: "accounts", Data: map[string]any{"accounts": adminAccountsSnapshot(pool, store)}})
+}
+
+// notifyAccountModelsSynced 在账户模型目录异步同步完成后通知宿主插件（如刷新宿主模型注册表）
+func (registry *requestRegistry) notifyAccountModelsSynced(accountID string) {
+	if registry == nil {
+		return
+	}
+	if hook := registry.modelsSyncedHook.Load(); hook != nil && *hook != nil {
+		(*hook)(accountID)
+	}
 }
