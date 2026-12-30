@@ -345,12 +345,37 @@ func (worker *NativeWorker) SendProtected(ctx context.Context, request Protected
 		}
 		return nil, err
 	}
+	if response.StatusCode == http.StatusOK && strings.HasSuffix(request.URL, "/AcceptTerms") {
+		worker.acceptedTerms()
+	}
 	return &RPCResponse{
 		StatusCode: response.StatusCode,
 		Header:     response.Header,
 		Body:       response.Body,
 		Proof:      request.Proof,
 	}, nil
+}
+
+// termsPage 是能照官网在页内记下条款同意的 workerRuntime
+type termsPage interface {
+	acceptedTerms()
+}
+
+// acceptedTerms 在账户当前的全部页面上记下条款同意，此后各页请求带同意后的 X-Goog-Ext-519733851-Bin
+func (worker *NativeWorker) acceptedTerms() {
+	pages := []workerRuntime{worker.current()}
+	worker.tabsMu.Lock()
+	for _, tab := range worker.tabs {
+		if tab.extra != nil {
+			pages = append(pages, tab.extra.runtime)
+		}
+	}
+	worker.tabsMu.Unlock()
+	for _, page := range pages {
+		if page, ok := page.(termsPage); ok {
+			page.acceptedTerms()
+		}
+	}
 }
 
 // countTokensBody 按 GenerateContent 构造伴随 CountTokens 正文与发出时延

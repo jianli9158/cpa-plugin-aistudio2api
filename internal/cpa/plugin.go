@@ -400,6 +400,13 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Description: "异常结束、流中断或流尾 5xx 时同轮重新生成的最大次数（0 表示禁用重试）",
 				},
 				{
+					Name:        "youtube_links_processing",
+					Type:        pluginapi.ConfigFieldTypeEnum,
+					Default:     config.YouTubeLinksProcessingDefault,
+					EnumValues:  []string{config.YouTubeLinksProcessingDefault, config.YouTubeLinksProcessingAgentic},
+					Description: "YouTube 链接转换出的视频处理方式（default 与官网默认一致 / agentic 在支持的模型上使用 AGENTIC）",
+				},
+				{
 					Name:        "fake_stream",
 					Type:        pluginapi.ConfigFieldTypeBoolean,
 					Default:     false,

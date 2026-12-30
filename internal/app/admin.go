@@ -233,7 +233,9 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 	if err := config.ValidateProxy(accountConfig.Proxy); err != nil {
 		return api.AdminAccount{}, invalidAccount(err)
 	}
-	environment := admin.accountEnvironment(ctx, admin.effectiveProxy(accountConfig.Proxy), input.Locale, timezone)
+	loginProxy, release := admin.reserveProxy(accountConfig.Proxy)
+	defer release()
+	environment := admin.accountEnvironment(ctx, loginProxy, input.Locale, timezone)
 	directory, err := os.MkdirTemp("", "aistudio2api-account-login-*")
 	if err != nil {
 		return api.AdminAccount{}, fmt.Errorf("创建隔离登录目录: %w", err)
@@ -251,7 +253,7 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 	admin.requests.logStage("auth", "INFO", api.LogStage{Name: "账户添加", Step: 1, Steps: 2}, "等待隔离登录")
 	api.ReportTaskStep(ctx, api.TaskStepLogin)
 	result, err := admin.login.Login(ctx, aistudio.IsolatedLoginRequest{
-		Directory: directory, Proxy: admin.effectiveProxy(accountConfig.Proxy),
+		Directory: directory, Proxy: loginProxy,
 		Locale: accountConfig.Locale, Timezone: accountConfig.Timezone, View: view,
 	})
 	if err != nil {
@@ -282,9 +284,10 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 		}
 		account, err = target.updateImportedAccount(ctx, existing.ID, 0, accountConfig.Note, result.StorageState, fpDir)
 	} else {
-		account, err = target.addAccount(accountConfig, result.StorageState, directory)
+		account, err = target.addAccount(accountConfig, result.StorageState, directory, loginProxy)
 	}
 	done()
+	release()
 	if err != nil {
 		return api.AdminAccount{}, err
 	}
@@ -395,11 +398,13 @@ func (admin *runtimeAdmin) ImportAccountState(ctx context.Context, input api.Acc
 	if err != nil {
 		return api.AdminAccount{}, invalidAccount(err)
 	}
-	environment := admin.accountEnvironment(ctx, admin.effectiveProxy(input.Proxy), input.Locale, timezone)
+	proxy, release := admin.reserveProxy(input.Proxy)
+	defer release()
+	environment := admin.accountEnvironment(ctx, proxy, input.Locale, timezone)
 	stage("INFO", api.LogStage{Step: 1, Steps: 2}, "检查 AI Studio 访问")
 	api.ReportTaskStep(ctx, api.TaskStepChecking)
 	if label == "" {
-		verification, err := chromeauth.VerifyAuthUser(ctx, &input.StorageState, admin.effectiveProxy(input.Proxy), input.AuthUser)
+		verification, err := chromeauth.VerifyAuthUser(ctx, &input.StorageState, proxy, input.AuthUser)
 		if errors.Is(err, chromeauth.ErrSignedOut) {
 			return api.AdminAccount{}, &adminOperationError{status: http.StatusBadRequest, code: "signed_out", message: err.Error()}
 		}
@@ -461,11 +466,12 @@ func (admin *runtimeAdmin) ImportAccountState(ctx context.Context, input api.Acc
 		fingerprintDirectory = directory
 	}
 	target, done = admin.accountCommit()
-	account, err := target.addAccount(accountConfig, input.StorageState, fingerprintDirectory)
+	account, err := target.addAccount(accountConfig, input.StorageState, fingerprintDirectory, proxy)
 	if err == nil && input.RenewalToken != "" {
 		err = target.savePairingRenewal(account.ID, input.RenewalToken)
 	}
 	done()
+	release()
 	if err != nil {
 		return api.AdminAccount{}, err
 	}
@@ -501,11 +507,12 @@ func (admin *runtimeAdmin) upsertAccount(
 	accountConfig aistudio.AccountConfig,
 	state aistudio.StorageState,
 	fingerprintDirectory string,
+	loginProxy string,
 ) (*aistudio.Account, error) {
 	if existing := admin.accountID(id); existing != "" {
 		return admin.updateImportedAccount(ctx, existing, accountConfig.AuthUser, accountConfig.Note, state, fingerprintDirectory)
 	}
-	return admin.addAccount(accountConfig, state, fingerprintDirectory)
+	return admin.addAccount(accountConfig, state, fingerprintDirectory, loginProxy)
 }
 
 // accountID 返回与 id 不区分大小写相同的已有账户 ID，没有时为空
@@ -572,6 +579,7 @@ func (admin *runtimeAdmin) addAccount(
 	accountConfig aistudio.AccountConfig,
 	state aistudio.StorageState,
 	fingerprintDirectory string,
+	loginProxy string,
 ) (created *aistudio.Account, resultErr error) {
 	account, publishLease, err := admin.store.Create(accountConfig, state)
 	if errors.Is(err, aistudio.ErrAccountExists) {
@@ -590,9 +598,7 @@ func (admin *runtimeAdmin) addAccount(
 			return nil, errors.Join(err, admin.store.Delete(account))
 		}
 	}
-	if strings.TrimSpace(account.Config.Proxy) == "" {
-		account.SetPoolProxy(admin.proxies.Next())
-	}
+	admin.bindNewAccountProxy(account, loginProxy)
 	if err := admin.workers.Add(account); err != nil {
 			return nil, errors.Join(err, admin.store.Delete(account))
 	}
@@ -1493,7 +1499,7 @@ func (admin *runtimeAdmin) refreshSystemProxy() bool {
 	case admin.directCheck.TryLock():
 		go func() {
 			defer admin.directCheck.Unlock()
-			if checkProxy(admin.lifecycle, "") == nil {
+			if egress.Check(admin.lifecycle, "") == nil {
 				admin.followSystemProxy()
 			}
 		}()
@@ -1562,6 +1568,28 @@ func (admin *runtimeAdmin) effectiveProxy(accountProxy string) string {
 		return proxy
 	}
 	return admin.currentGlobalProxy()
+}
+
+// reserveProxy 为正在添加的账户选定出口：填写的代理，其次在代理池中预留的代理，代理池为空时为全局代理；返回出口与取消预留的函数
+func (admin *runtimeAdmin) reserveProxy(accountProxy string) (string, func()) {
+	if proxy := strings.TrimSpace(accountProxy); proxy != "" {
+		return proxy, func() {}
+	}
+	if proxy, release := admin.proxies.Reserve(); proxy != "" {
+		return proxy, release
+	}
+	return admin.currentGlobalProxy(), func() {}
+}
+
+// bindNewAccountProxy 把没有固定代理的新账户绑定到添加时所用的代理，该代理已移出代理池或不可用时重新分配
+func (admin *runtimeAdmin) bindNewAccountProxy(account *aistudio.Account, loginProxy string) {
+	if strings.TrimSpace(account.Config.Proxy) != "" {
+		return
+	}
+	if !admin.proxies.Available(loginProxy) {
+		loginProxy = admin.proxies.Next()
+	}
+	account.SetPoolProxy(loginProxy)
 }
 
 func (admin *runtimeAdmin) loginRequest(account *aistudio.Account, directory string) aistudio.IsolatedLoginRequest {
@@ -1665,7 +1693,7 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		LogFile:        value.LogFile, LogMaxTotalMB: value.LogMaxTotalMB,
 		AdminAuthEnabled: value.AdminAuthEnabled, AdminUsername: strings.TrimSpace(value.AdminUsername), AdminPassword: password,
 		BuildNativeNonstream: value.BuildNativeNonstream,
-		NonstreamKeepalive:   value.NonstreamKeepalive, FakeStream: value.FakeStream, YouTubeLinks: value.YouTubeLinks,
+		NonstreamKeepalive:   value.NonstreamKeepalive, FakeStream: value.FakeStream, YouTubeLinks: value.YouTubeLinks, YouTubeLinksProcessing: strings.ToLower(strings.TrimSpace(value.YouTubeLinksProcessing)),
 		StripThoughtSignatures: value.StripThoughtSignatures,
 		SearchModelAliases:     value.SearchModelAliases, DiscoverHiddenModels: value.DiscoverHiddenModels, GoogleSearch: value.GoogleSearch,
 		ContinuationRewrite: value.ContinuationRewrite, ContinuationPrompt: strings.TrimSpace(value.ContinuationPrompt), OutputContinuationStep: value.OutputContinuationStep,
@@ -2051,7 +2079,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		AdminAuthEnabled: cfg.AdminAuthEnabled, AdminUsername: cfg.AdminUsername,
 		AdminPasswordSet: cfg.AdminPassword != "", SavedAdminPassword: cfg.AdminPassword,
 		BuildNativeNonstream: cfg.BuildNativeNonstream,
-		NonstreamKeepalive:   cfg.NonstreamKeepalive, FakeStream: cfg.FakeStream, YouTubeLinks: cfg.YouTubeLinks,
+		NonstreamKeepalive:   cfg.NonstreamKeepalive, FakeStream: cfg.FakeStream, YouTubeLinks: cfg.YouTubeLinks, YouTubeLinksProcessing: cfg.YouTubeLinksProcessing,
 		StripThoughtSignatures: cfg.StripThoughtSignatures,
 		SearchModelAliases:     cfg.SearchModelAliases, DiscoverHiddenModels: cfg.DiscoverHiddenModels, GoogleSearch: cfg.GoogleSearch,
 		ContinuationRewrite: cfg.ContinuationRewrite, ContinuationPrompt: cfg.ContinuationPrompt, OutputContinuationStep: cfg.OutputContinuationStep,

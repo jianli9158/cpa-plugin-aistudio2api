@@ -29,7 +29,7 @@ func expandTildePath(raw string) string {
 
 const (
 	PluginID      = "aistudio2api"
-	PluginVersion = "1.4.4"
+	PluginVersion = "1.5.0"
 	ProviderID    = "aistudio2api"
 )
 
@@ -63,6 +63,7 @@ type PluginConfig struct {
 	FakeStream             *bool         `json:"fake_stream" yaml:"fake_stream"`
 	StripThoughtSignatures *bool         `json:"strip_thought_signatures" yaml:"strip_thought_signatures"`
 	YouTubeLinks           *bool         `json:"youtube_links" yaml:"youtube_links"`
+	YouTubeLinksProcessing string        `json:"youtube_links_processing" yaml:"youtube_links_processing"`
 	FileSharing            *bool         `json:"file_sharing" yaml:"file_sharing"`
 	FileSharingUploads     *bool         `json:"file_sharing_uploads" yaml:"file_sharing_uploads"`
 	FileSharingVideos      *bool         `json:"file_sharing_videos" yaml:"file_sharing_videos"`
@@ -196,6 +197,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 			}
 			if pcfg.YouTubeLinks == nil {
 				pcfg.YouTubeLinks = opt.YouTubeLinks
+			}
+			if pcfg.YouTubeLinksProcessing == "" {
+				pcfg.YouTubeLinksProcessing = opt.YouTubeLinksProcessing
 			}
 			if pcfg.FileSharing == nil {
 				pcfg.FileSharing = opt.FileSharing
@@ -438,6 +442,13 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 	cfg.FakeStream = boolOrDefault(pcfg.FakeStream, false)
 	cfg.StripThoughtSignatures = boolOrDefault(pcfg.StripThoughtSignatures, false)
 	cfg.YouTubeLinks = boolOrDefault(pcfg.YouTubeLinks, true)
+	ytProcessing := strings.ToLower(strings.TrimSpace(pcfg.YouTubeLinksProcessing))
+	if ytProcessing == "" {
+		ytProcessing = strings.ToLower(strings.TrimSpace(os.Getenv("YOUTUBE_LINKS_PROCESSING")))
+	}
+	if ytProcessing == config.YouTubeLinksProcessingDefault || ytProcessing == config.YouTubeLinksProcessingAgentic {
+		cfg.YouTubeLinksProcessing = ytProcessing
+	}
 	cfg.FileSharing = boolOrDefault(pcfg.FileSharing, false)
 	cfg.FileSharingUploads = boolOrDefault(pcfg.FileSharingUploads, true)
 	cfg.FileSharingVideos = boolOrDefault(pcfg.FileSharingVideos, true)

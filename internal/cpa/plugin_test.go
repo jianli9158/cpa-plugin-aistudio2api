@@ -1068,6 +1068,80 @@ func TestMaxRegenerationsConfigAndLiveReload(t *testing.T) {
 	}
 }
 
+func TestYouTubeLinksProcessingConfigAndField(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+
+	_, cfgDefault, err := cpa.ParsePluginConfig([]byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\n"))
+	if err != nil {
+		t.Fatalf("ParsePluginConfig(default) failed: %v", err)
+	}
+	if cfgDefault.YouTubeLinksProcessing != "default" {
+		t.Fatalf("expected default YouTubeLinksProcessing=default, got %q", cfgDefault.YouTubeLinksProcessing)
+	}
+
+	_, cfgAgentic, err := cpa.ParsePluginConfig([]byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nyoutube_links_processing: AGENTIC\n"))
+	if err != nil {
+		t.Fatalf("ParsePluginConfig(agentic) failed: %v", err)
+	}
+	if cfgAgentic.YouTubeLinksProcessing != "agentic" {
+		t.Fatalf("expected YouTubeLinksProcessing=agentic, got %q", cfgAgentic.YouTubeLinksProcessing)
+	}
+
+	_, cfgNested, err := cpa.ParsePluginConfig([]byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\noptions:\n  youtube_links_processing: agentic\n"))
+	if err != nil {
+		t.Fatalf("ParsePluginConfig(nested) failed: %v", err)
+	}
+	if cfgNested.YouTubeLinksProcessing != "agentic" {
+		t.Fatalf("expected nested YouTubeLinksProcessing=agentic, got %q", cfgNested.YouTubeLinksProcessing)
+	}
+
+	_, cfgInvalid, err := cpa.ParsePluginConfig([]byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nyoutube_links_processing: bogus\n"))
+	if err != nil {
+		t.Fatalf("ParsePluginConfig(invalid) failed: %v", err)
+	}
+	if cfgInvalid.YouTubeLinksProcessing != "default" {
+		t.Fatalf("expected invalid YouTubeLinksProcessing to keep default, got %q", cfgInvalid.YouTubeLinksProcessing)
+	}
+
+	p := cpa.NewPlugin(nil)
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
+	}()
+	baseYAML := "data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\nyoutube_links_processing: agentic\n"
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    []byte(baseYAML),
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	regRes, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq)
+	if err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+	rawReg, _ := json.Marshal(regRes)
+	var parsedReg struct {
+		Metadata pluginapi.Metadata `json:"metadata"`
+	}
+	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
+		t.Fatalf("unmarshal register response: %v", err)
+	}
+	foundField := false
+	for _, field := range parsedReg.Metadata.ConfigFields {
+		if field.Name == "youtube_links_processing" {
+			foundField = true
+			if field.Default != "default" || len(field.EnumValues) != 2 {
+				t.Fatalf("unexpected youtube_links_processing field: %+v", field)
+			}
+		}
+	}
+	if !foundField {
+		t.Fatal("expected youtube_links_processing in ConfigFields")
+	}
+	if p.Config().YouTubeLinksProcessing != "agentic" {
+		t.Fatalf("expected active YouTubeLinksProcessing=agentic, got %q", p.Config().YouTubeLinksProcessing)
+	}
+}
+
 func TestWebUISessionStorageLogsLimitAndHostLogBridge(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
@@ -1733,8 +1807,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.4.4" {
-		t.Fatalf("expected plugin version 1.4.4, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.5.0" {
+		t.Fatalf("expected plugin version 1.5.0, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {

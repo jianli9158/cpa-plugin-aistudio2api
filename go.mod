@@ -3,10 +3,10 @@ module github.com/Mag1cFall/AIStudio2API
 go 1.27.4
 
 require (
-	github.com/Mag1cFall/fhttp v0.7.4-chrome.1
+	github.com/Mag1cFall/fhttp v0.7.5-chrome.1
 	github.com/Mag1cFall/jxl v0.2.4-lazy.1
 	github.com/bogdanfinn/utls v1.8.3-barnius
-	github.com/dlclark/regexp2/v2 v2.16.0
+	github.com/dlclark/regexp2/v2 v2.19.0
 	github.com/gen2brain/gav1d v0.4.1
 	github.com/gofrs/flock v0.13.2
 	github.com/google/uuid v1.6.0
