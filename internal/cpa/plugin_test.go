@@ -1114,7 +1114,18 @@ func TestWebUISessionStorageLogsLimitAndHostLogBridge(t *testing.T) {
 	if strings.Contains(uiHTML, "无痕重登") {
 		t.Fatal("webui.html must use 隔离重登 instead of 无痕重登")
 	}
-	for _, needle := range []string{"localStorage.setItem('cpa_aistudio2api_key'", "sessionStorage.setItem('cpa_aistudio2api_key'", "隔离重登", "document.hidden", "visibilitychange", "/v0/management/aistudio2api/logs?limit=80"} {
+	for _, needle := range []string{
+		"localStorage.setItem('cpa_aistudio2api_key'",
+		"sessionStorage.setItem('cpa_aistudio2api_key'",
+		"隔离重登",
+		"document.hidden",
+		"visibilitychange",
+		"/v8/management/plugins",
+		"/v8/management/plugin-routes/",
+		"X-CPA-Plugin-Generation",
+		"X-CPA-Plugin-SHA256",
+		"/aistudio2api/logs?limit=80",
+	} {
 		if !strings.Contains(uiHTML, needle) {
 			t.Fatalf("expected %q in webui.html", needle)
 		}
@@ -1435,7 +1446,7 @@ func TestManagementAccountStateRestoreAndAuthSync(t *testing.T) {
 		t.Fatalf("webui handle failed: %v", err)
 	}
 	uiHTML := string(uiRes.(pluginapi.ManagementResponse).Body)
-	for _, needle := range []string{"restore-account", "/v0/management/aistudio2api/accounts/state", "transitionLabels", "catalog_error"} {
+	for _, needle := range []string{"restore-account", "/aistudio2api/accounts/state", "transitionLabels", "catalog_error"} {
 		if !strings.Contains(uiHTML, needle) {
 			t.Fatalf("expected %q in webui.html", needle)
 		}
@@ -1722,8 +1733,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.4.2" {
-		t.Fatalf("expected plugin version 1.4.2, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.4.3" {
+		t.Fatalf("expected plugin version 1.4.3, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -1983,8 +1994,11 @@ func TestCamoufoxLoginBrowserDetectionStatusAndHotReload(t *testing.T) {
 		t.Fatalf("management.routes failed: %v", err)
 	}
 	routesJSON, _ := json.Marshal(routesRaw)
-	if !strings.Contains(string(routesJSON), "/v0/management/aistudio2api/accounts/verify") {
-		t.Fatalf("expected /v0/management/aistudio2api/accounts/verify route registered")
+	if !strings.Contains(string(routesJSON), `"/aistudio2api/accounts/verify"`) {
+		t.Fatalf("expected relative /aistudio2api/accounts/verify route registered, got %s", string(routesJSON))
+	}
+	if strings.Contains(string(routesJSON), "/v0/management/") || strings.Contains(string(routesJSON), "/v8/management/") {
+		t.Fatalf("management.register must emit version-agnostic relative route paths, got %s", string(routesJSON))
 	}
 	verifyReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodPost,
@@ -2908,5 +2922,115 @@ func TestMethodMismatchReturns400AndDefaultFirstEventTimeout(t *testing.T) {
 	var missingABIErr *pluginabi.Error
 	if !errors.As(missingErr, &missingABIErr) || missingABIErr.HTTPStatus != http.StatusNotFound {
 		t.Fatalf("expected HTTP 404 for unknown model, got %+v (%v)", missingABIErr, missingErr)
+	}
+}
+
+func TestManagementV8RoutesAndResourceBasePath(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+	t.Setenv("AISTUDIO2API_NO_AUTO_BROWSER", "1")
+
+	p := cpa.NewPlugin(nil)
+	defer func() { _, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil) }()
+
+	cfgYAML := []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+
+	// Register management routes with a v8 host registration payload.
+	mgmtRegReq := []byte(`{"BasePath":"/v8/management","ResourceBasePath":"/v8/resource/plugins/aistudio2api"}`)
+	mgmtRegRaw, err := p.HandleMethod(pluginabi.MethodManagementRegister, mgmtRegReq)
+	if err != nil {
+		t.Fatalf("management.register failed: %v", err)
+	}
+	mgmtRegJSON, err := json.Marshal(mgmtRegRaw)
+	if err != nil {
+		t.Fatalf("marshal management.register: %v", err)
+	}
+	var parsedReg struct {
+		Routes    []pluginapi.ManagementRoute `json:"routes"`
+		Resources []pluginapi.ResourceRoute   `json:"resources"`
+	}
+	if err := json.Unmarshal(mgmtRegJSON, &parsedReg); err != nil {
+		t.Fatalf("unmarshal management.register: %v", err)
+	}
+	if len(parsedReg.Routes) != 18 {
+		t.Fatalf("expected 18 management routes, got %d", len(parsedReg.Routes))
+	}
+	for _, route := range parsedReg.Routes {
+		if !strings.HasPrefix(route.Path, "/aistudio2api/") {
+			t.Fatalf("expected relative /aistudio2api/ route path, got %q", route.Path)
+		}
+		if strings.Contains(route.Path, "/v0/management") || strings.Contains(route.Path, "/v8/management") {
+			t.Fatalf("route path must not hardcode /v0/management or /v8/management prefix: %q", route.Path)
+		}
+	}
+
+	// Dispatch must accept relative, v8 plugin-routes, v8 direct, and legacy v0 management paths.
+	for _, statusPath := range []string{
+		"/aistudio2api/status",
+		"/v8/management/plugin-routes/aistudio2api/aistudio2api/status",
+		"/v8/management/aistudio2api/status",
+		"/v0/management/aistudio2api/status",
+	} {
+		reqRaw, _ := json.Marshal(pluginapi.ManagementRequest{
+			Method: http.MethodGet,
+			Path:   statusPath,
+		})
+		resRaw, err := p.HandleMethod(pluginabi.MethodManagementHandle, reqRaw)
+		if err != nil {
+			t.Fatalf("management.handle %q failed: %v", statusPath, err)
+		}
+		resp := resRaw.(pluginapi.ManagementResponse)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(resp.Body), `"waa_backend":"spidermonkey"`) {
+			t.Fatalf("unexpected status response for %q: status=%d body=%s", statusPath, resp.StatusCode, string(resp.Body))
+		}
+	}
+
+	// Resource UI must serve HTML on both /v8/resource/plugins/... and /v0/resource/plugins/...
+	for _, uiPath := range []string{
+		"/v8/resource/plugins/aistudio2api/accounts",
+		"/v0/resource/plugins/aistudio2api/accounts",
+		"/accounts",
+	} {
+		reqRaw, _ := json.Marshal(pluginapi.ManagementRequest{
+			Method: http.MethodGet,
+			Path:   uiPath,
+		})
+		resRaw, err := p.HandleMethod(pluginabi.MethodManagementHandle, reqRaw)
+		if err != nil {
+			t.Fatalf("management.handle UI %q failed: %v", uiPath, err)
+		}
+		resp := resRaw.(pluginapi.ManagementResponse)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Headers.Get("Content-Type"), "text/html") {
+			t.Fatalf("expected text/html 200 on %q, got status=%d ct=%q", uiPath, resp.StatusCode, resp.Headers.Get("Content-Type"))
+		}
+	}
+
+	// auth.login_start should use the ResourceBasePath advertised by the host.
+	startRes, err := p.HandleMethod(pluginabi.MethodAuthLoginStart, []byte(`{"provider":"aistudio2api","base_url":"http://127.0.0.1:8317/v8/management/oauth/callback"}`))
+	if err != nil {
+		t.Fatalf("auth.login_start failed: %v", err)
+	}
+	if got := startRes.(pluginapi.AuthLoginStartResponse).URL; got != "http://127.0.0.1:8317/v8/resource/plugins/aistudio2api/accounts" {
+		t.Fatalf("expected v8 resource URL from host ResourceBasePath, got %q", got)
+	}
+
+	// Snake_case resource_base_path must also be respected.
+	if _, err := p.HandleMethod(pluginabi.MethodManagementRegister, []byte(`{"resource_base_path":"/custom/resource/plugins/aistudio2api/"}`)); err != nil {
+		t.Fatalf("management.register snake_case failed: %v", err)
+	}
+	startRes2, err := p.HandleMethod(pluginabi.MethodAuthLoginStart, []byte(`{"provider":"aistudio2api","base_url":"http://127.0.0.1:8317/v8/management/oauth/callback"}`))
+	if err != nil {
+		t.Fatalf("auth.login_start (snake_case) failed: %v", err)
+	}
+	if got := startRes2.(pluginapi.AuthLoginStartResponse).URL; got != "http://127.0.0.1:8317/custom/resource/plugins/aistudio2api/accounts" {
+		t.Fatalf("expected custom resource URL from snake_case resource_base_path, got %q", got)
 	}
 }

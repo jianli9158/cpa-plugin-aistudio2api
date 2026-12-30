@@ -435,7 +435,7 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 	}
 
 	origin := resolveHostOrigin(req.BaseURL)
-	loginURL := origin + "/v0/resource/plugins/aistudio2api/accounts"
+	loginURL := origin + p.resourceBasePathOrDefault() + "/accounts"
 	instructions := "Local isolated browser window has been launched for Google AI Studio login. Complete sign-in there, or open " + loginURL + " to manage accounts."
 	switch activeBrowser {
 	case aistudio.LoginBrowserCamoufox:

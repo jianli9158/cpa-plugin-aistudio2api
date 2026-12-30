@@ -933,6 +933,8 @@ const translations = {
   ' 模型 ': ' model ',
   ' 的冷却状态': '',
   '清除冷却失败: ': 'Failed to clear cooldown: ',
+  '插件当前处于熔断状态，请在插件管理页重新启用': 'Plugin is currently fused; re-enable it on the Plugins page',
+  '插件当前未启用，请先在插件管理页启用': 'Plugin is currently disabled; enable it on the Plugins page',
   '暂无日志': 'No logs',
   '等待页面:': 'Page wait:',
   '页面操作:': 'Page interaction:',
@@ -1068,11 +1070,87 @@ function getKey() {
   return '';
 }
 
+const PLUGIN_ID = 'aistudio2api';
+let pluginRouteState = null;
+let pluginRoutePromise = null;
+
+function resetPluginRouteContext() {
+  pluginRouteState = null;
+  pluginRoutePromise = null;
+}
+
+function normalizePluginSubpath(path) {
+  let clean = String(path || '').trim();
+  const prefixes = ['/v8/management/plugin-routes/' + PLUGIN_ID, '/v8/management', '/v0/management'];
+  for (const prefix of prefixes) {
+    if (clean.startsWith(prefix + '/')) {
+      clean = clean.slice(prefix.length);
+      break;
+    }
+  }
+  return clean;
+}
+
+async function resolvePluginRouteContext(key, forceRefresh = false) {
+  if (!forceRefresh && pluginRouteState) return pluginRouteState;
+  if (!forceRefresh && pluginRoutePromise) return pluginRoutePromise;
+  const run = (async () => {
+    const res = await fetch('/v8/management/plugins', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        'Authorization': 'Bearer ' + key,
+        'X-Management-Key': key
+      }
+    });
+    if (res.status === 401 || res.status === 403) {
+      lastRejectedKey = key;
+      updateKeyBadge();
+      throw new Error(t('CPA 管理密钥错误 (HTTP ') + res.status + t(')，已停止重复请求以防止 IP 被封禁，请核对右上角管理密钥'));
+    }
+    if (res.status === 404 || res.status === 405) {
+      pluginRouteState = { mode: 'v0' };
+      return pluginRouteState;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || data.message || ('HTTP ' + res.status));
+    }
+    const list = Array.isArray(data.plugins) ? data.plugins : [];
+    const entry = list.find(p => p && p.id === PLUGIN_ID);
+    if (entry) {
+      if (entry.fused) {
+        throw new Error(t('插件当前处于熔断状态，请在插件管理页重新启用'));
+      }
+      if (entry.enabled === false) {
+        throw new Error(t('插件当前未启用，请先在插件管理页启用'));
+      }
+      if (entry.runtime_generation) {
+        pluginRouteState = {
+          mode: 'v8',
+          generation: String(entry.runtime_generation),
+          sha256: String(entry.artifact_sha256 || '')
+        };
+        return pluginRouteState;
+      }
+    }
+    pluginRouteState = { mode: 'v0' };
+    return pluginRouteState;
+  })();
+  pluginRoutePromise = run;
+  try {
+    return await run;
+  } finally {
+    if (pluginRoutePromise === run) pluginRoutePromise = null;
+  }
+}
+
 function saveKeyAndReload() {
   const input = document.getElementById('mgmtKey');
   const k = input ? input.value.trim() : '';
   if (input) input.value = k;
   lastRejectedKey = null;
+  resetPluginRouteContext();
   if (k) {
     try { localStorage.setItem('cpa_aistudio2api_key', k); } catch (_) {}
     try { sessionStorage.setItem('cpa_aistudio2api_key', k); } catch (_) {}
@@ -1100,8 +1178,9 @@ function showToast(msg, isErr) {
 }
 
 async function apiCall(path, method = 'GET', body = null) {
-  const headers = { 'Content-Type': 'application/json' };
-  const isMgmtRoute = path.startsWith('/v0/management/');
+  const subpath = normalizePluginSubpath(path);
+  const isPluginRoute = subpath.startsWith('/' + PLUGIN_ID + '/');
+  const isMgmtRoute = isPluginRoute || path.startsWith('/v8/management/') || path.startsWith('/v0/management/');
   const key = getKey();
   if (isMgmtRoute) {
     if (!key) {
@@ -1117,20 +1196,52 @@ async function apiCall(path, method = 'GET', body = null) {
       if (input) input.focus();
       throw new Error(t('当前管理密钥验证失败 (401/403)，为防止触发 CPA IP 封禁已拦截请求，请修改正确的密钥后点击「保存密钥」'));
     }
-    headers['Authorization'] = 'Bearer ' + key;
-    headers['X-Management-Key'] = key;
   }
-  const opts = { method, headers };
-  if (body !== null) opts.body = JSON.stringify(body);
-  const res = await fetch(path, opts);
-  const data = await res.json().catch(() => ({}));
+
+  const execute = async (forceRefresh) => {
+    const headers = { 'Content-Type': 'application/json' };
+    let targetUrl = path;
+    let usedV8Scoped = false;
+    if (isMgmtRoute) {
+      headers['Authorization'] = 'Bearer ' + key;
+      headers['X-Management-Key'] = key;
+    }
+    if (isPluginRoute) {
+      const routeCtx = await resolvePluginRouteContext(key, forceRefresh);
+      if (routeCtx.mode === 'v8') {
+        targetUrl = '/v8/management/plugin-routes/' + PLUGIN_ID + subpath;
+        headers['X-CPA-Plugin-Generation'] = routeCtx.generation;
+        if (routeCtx.sha256) {
+          headers['X-CPA-Plugin-SHA256'] = routeCtx.sha256;
+        }
+        usedV8Scoped = true;
+      } else {
+        targetUrl = '/v0/management' + subpath;
+      }
+    }
+    const opts = { method, headers, cache: 'no-store' };
+    if (body !== null) opts.body = JSON.stringify(body);
+    const res = await fetch(targetUrl, opts);
+    const data = await res.json().catch(() => ({}));
+    return { res, data, usedV8Scoped };
+  };
+
+  let { res, data, usedV8Scoped } = await execute(false);
+  if (usedV8Scoped && res.status === 409) {
+    const errCode = data.code || (data.error && data.error.code) || '';
+    if (!errCode || errCode === 'plugin_generation_mismatch' || errCode === 'plugin_artifact_mismatch') {
+      resetPluginRouteContext();
+      ({ res, data, usedV8Scoped } = await execute(true));
+    }
+  }
   if (!res.ok) {
     if (isMgmtRoute && (res.status === 401 || res.status === 403)) {
       lastRejectedKey = key;
       updateKeyBadge();
       throw new Error(t('CPA 管理密钥错误 (HTTP ') + res.status + t(')，已停止重复请求以防止 IP 被封禁，请核对右上角管理密钥'));
     }
-    throw new Error(data.error || data.message || ('HTTP ' + res.status));
+    const msg = (typeof data.error === 'string' && data.error) || (data.error && data.error.message) || data.message || ('HTTP ' + res.status);
+    throw new Error(msg);
   }
   return data;
 }
@@ -1149,7 +1260,7 @@ async function loadStatus() {
     return;
   }
   try {
-    const data = await apiCall('/v0/management/aistudio2api/status');
+    const data = await apiCall('/aistudio2api/status');
     const st = data.status || {};
     const counts = st.accounts || {};
     const state = (st.state || 'STOPPED').toUpperCase();
@@ -1506,7 +1617,7 @@ async function saveAccountProxy(accountId, overrideProxy) {
   }
   try {
     showToast(t('正在更新账户 ') + accountId + t(' 的代理配置...'), false);
-    await apiCall('/v0/management/aistudio2api/accounts/update', 'POST', {
+    await apiCall('/aistudio2api/accounts/update', 'POST', {
       account_id: accountId,
       enabled: enabled,
       proxy: proxy,
@@ -1540,7 +1651,7 @@ async function startService() {
   }
   try {
     showToast(t('正在启动生成服务并预热 SpiderMonkey WAA Worker...'), false);
-    await apiCall('/v0/management/aistudio2api/service/start', 'POST', {});
+    await apiCall('/aistudio2api/service/start', 'POST', {});
     showToast(t('生成服务已启动'), false);
     await loadStatus();
     loadLogs();
@@ -1557,7 +1668,7 @@ async function stopService() {
     toggleBtn.textContent = t('停止中...');
   }
   try {
-    await apiCall('/v0/management/aistudio2api/service/stop', 'POST', {});
+    await apiCall('/aistudio2api/service/stop', 'POST', {});
     showToast(t('生成服务已停止'), false);
     await loadStatus();
   } catch (e) {
@@ -1675,7 +1786,7 @@ async function loginWithChromeBrowser() {
     showToast(useCamoufox
       ? t('已启动本机 Camoufox 指纹隔离窗口，请登录 Google 账号并完成 AI Studio 授权，完成后窗口将自动关闭...')
       : t('已启动本机 Chrome 独立窗口，请登录 Google 账号并完成 AI Studio 授权，完成后窗口将自动关闭...'), false);
-    const res = await apiCall('/v0/management/aistudio2api/accounts/login-browser', 'POST', { proxy });
+    const res = await apiCall('/aistudio2api/accounts/login-browser', 'POST', { proxy });
     const accId = res.account ? res.account.id : '';
     showToast((useCamoufox ? t('Camoufox 登录成功，已自动导入账户: ') : t('Chrome 登录成功，已自动导入账户: ')) + accId, false);
     await loadStatus();
@@ -1707,7 +1818,7 @@ async function reloginAccount(id) {
     showToast(t('已为账户 ') + id + (useCamoufox
       ? t(' 启动本机 Camoufox 隔离窗口（已复用该号指纹、代理与登录信息），请在窗口中确认或完成登录...')
       : t(' 启动本机 Chrome 隔离窗口（已复用该号代理与登录信息），请在窗口中确认或完成登录...')), false);
-    const res = await apiCall('/v0/management/aistudio2api/accounts/relogin', 'POST', { account_id: id });
+    const res = await apiCall('/aistudio2api/accounts/relogin', 'POST', { account_id: id });
     showToast(t('账户 ') + (res.account ? res.account.id : id) + t(' 重新登录并更新成功！'), false);
     await loadStatus();
     loadLogs();
@@ -1722,7 +1833,7 @@ async function verifyAccountBrowser(id) {
     showToast(t('已为账户 ') + id + (useCamoufox
       ? t(' 启动同指纹 Camoufox 验证窗口（已自动注入该号 Cookie 与代理），请完成扫码或安全验证...')
       : t(' 启动隔离 Chrome 验证窗口（已自动注入该号 Cookie 与代理），请完成扫码或安全验证...')), false);
-    const res = await apiCall('/v0/management/aistudio2api/accounts/verify', 'POST', { account_id: id });
+    const res = await apiCall('/aistudio2api/accounts/verify', 'POST', { account_id: id });
     const accId = res.account ? res.account.id : id;
     if (res.verification_required) {
       showToast(t('账户 ') + accId + t(' 验证窗口已关闭，当前仍需验证'), true);
@@ -1748,7 +1859,7 @@ async function importCookieAccount() {
   const authUser = parseInt(document.getElementById('accAuthUser').value || '0', 10);
   try {
     showToast(t('正在验证 Cookie 并导入账户...'), false);
-    const res = await apiCall('/v0/management/aistudio2api/accounts', 'POST', {
+    const res = await apiCall('/aistudio2api/accounts', 'POST', {
       label, proxy, auth_user: authUser, cookies
     });
     document.getElementById('accCookies').value = '';
@@ -1769,7 +1880,7 @@ async function discoverCookieAccounts() {
   const proxyEl = document.getElementById('cookieProxy');
   const proxy = proxyEl ? proxyEl.value.trim() : '';
   try {
-    const res = await apiCall('/v0/management/aistudio2api/accounts/discover-cookies', 'POST', { cookies, proxy });
+    const res = await apiCall('/aistudio2api/accounts/discover-cookies', 'POST', { cookies, proxy });
     const list = (res.accounts || []).map(a => a.email + ' (authuser=' + a.auth_user + (a.imported ? t(', 已导入') : '') + (a.restricted ? t(', 受限: ') + a.restricted : '') + ')').join(', ');
     showToast(t('识别到账号: ') + (list || t('无')), false);
   } catch (e) {
@@ -1780,7 +1891,7 @@ async function discoverCookieAccounts() {
 async function refreshAccount(id) {
   try {
     showToast(t('正在刷新账户 ') + id + t(' 的模型目录与权益...'), false);
-    const res = await apiCall('/v0/management/aistudio2api/accounts/refresh', 'POST', { account_id: id });
+    const res = await apiCall('/aistudio2api/accounts/refresh', 'POST', { account_id: id });
     showToast(t('刷新成功，共 ') + (res.models_count || 0) + t(' 个模型'), false);
     loadStatus();
   } catch (e) {
@@ -1795,7 +1906,7 @@ async function checkAccountExits() {
     btn.textContent = t('检测中...');
   }
   try {
-    const res = await apiCall('/v0/management/aistudio2api/accounts/exits');
+    const res = await apiCall('/aistudio2api/accounts/exits');
     const exits = res.exits || [];
     if (!box) return;
     if (!exits.length) {
@@ -1842,7 +1953,7 @@ async function toggleAccount(id, enabled) {
   const locale = (acc && acc.locale) ? acc.locale : '';
   const timezone = (acc && acc.timezone) ? acc.timezone : '';
   try {
-    await apiCall('/v0/management/aistudio2api/accounts/update', 'POST', {
+    await apiCall('/aistudio2api/accounts/update', 'POST', {
       account_id: id, enabled, locale, timezone
     });
     loadStatus();
@@ -1853,7 +1964,7 @@ async function toggleAccount(id, enabled) {
 
 async function restoreAccount(id) {
   try {
-    await apiCall('/v0/management/aistudio2api/accounts/state', 'POST', { account_id: id, state: 'ready' });
+    await apiCall('/aistudio2api/accounts/state', 'POST', { account_id: id, state: 'ready' });
     showToast(t('已将账户 ') + id + t(' 恢复为就绪状态'), false);
     await loadStatus();
     loadLogs();
@@ -1865,7 +1976,7 @@ async function restoreAccount(id) {
 async function deleteAccount(id) {
   if (!confirm(t('确认删除账户 ') + id + t(' 吗？'))) return;
   try {
-    await apiCall('/v0/management/aistudio2api/accounts/delete', 'POST', { account_id: id });
+    await apiCall('/aistudio2api/accounts/delete', 'POST', { account_id: id });
     showToast(t('已删除账户 ') + id, false);
     loadStatus();
   } catch (e) {
@@ -1875,7 +1986,7 @@ async function deleteAccount(id) {
 
 async function syncAuthFiles() {
   try {
-    const res = await apiCall('/v0/management/aistudio2api/accounts/sync-auth', 'POST', {});
+    const res = await apiCall('/aistudio2api/accounts/sync-auth', 'POST', {});
     showToast(t('已同步 ') + (res.synced || 0) + t(' 个账户至 CLIProxyAPI 凭证目录'), false);
   } catch (e) {
     showToast(t('同步失败: ') + e.message, true);
@@ -1888,7 +1999,7 @@ async function clearCooldowns(accountId, scope = '') {
     return;
   }
   try {
-    await apiCall('/v0/management/aistudio2api/cooldowns/clear', 'POST', {
+    await apiCall('/aistudio2api/cooldowns/clear', 'POST', {
       account_id: accountId,
       scope: scope || ''
     });
@@ -1916,7 +2027,7 @@ async function loadLogs() {
     return;
   }
   try {
-    const res = await apiCall('/v0/management/aistudio2api/logs?limit=80');
+    const res = await apiCall('/aistudio2api/logs?limit=80');
     const logs = res.logs || [];
     const box = document.getElementById('logsBox');
     if (!logs.length) {

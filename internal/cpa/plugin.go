@@ -35,10 +35,11 @@ type Plugin struct {
 	loginStates     map[string]*loginSessionState
 	excludedMu      sync.RWMutex
 	accountExcluded map[string][]string
-	hostExcluded    map[string][]string
-	hostAliases     map[string][]pluginapi.ModelAlias
-	hostAuthDir     string
-	chromeLogin     sync.Mutex
+	hostExcluded     map[string][]string
+	hostAliases      map[string][]pluginapi.ModelAlias
+	hostAuthDir      string
+	resourceBasePath string
+	chromeLogin      sync.Mutex
 	unhealthySyncMu sync.Mutex
 	unhealthySynced map[string]string
 	servedModelsMu  sync.Mutex
@@ -288,7 +289,7 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 	case pluginabi.MethodCommandLineExecute:
 		return p.handleCLIRun(raw)
 	case pluginabi.MethodManagementRegister:
-		return p.handleManagementRegister()
+		return p.handleManagementRegister(raw)
 	case pluginabi.MethodManagementHandle:
 		return p.handleManagementHandle(raw)
 
@@ -641,6 +642,7 @@ func (p *Plugin) handleShutdown() (any, error) {
 	clear(p.hostExcluded)
 	clear(p.hostAliases)
 	p.hostAuthDir = ""
+	p.resourceBasePath = ""
 	p.excludedMu.Unlock()
 	p.unhealthySyncMu.Lock()
 	clear(p.unhealthySynced)

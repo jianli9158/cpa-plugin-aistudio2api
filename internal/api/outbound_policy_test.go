@@ -315,6 +315,7 @@ func TestMCPRedirectValidationAndCrossOriginHeaderStripping(t *testing.T) {
 		location string
 	}{
 		{"redirect_to_loopback", "http://127.0.0.1:8317/v0/management/config"},
+		{"redirect_to_loopback_v8", "http://127.0.0.1:8317/v8/management/config"},
 		{"redirect_to_metadata_ip", "http://169.254.169.254/latest/meta-data/"},
 		{"redirect_to_allowlisted_host_resolving_to_metadata", "https://internal.trusted.example/meta"},
 		{"redirect_to_unallowlisted_public_host", "https://evil.example.net/steal"},
@@ -561,6 +562,7 @@ func TestOutboundProxyDelegatesDNSAndBlocksLiteralPrivateIPs(t *testing.T) {
 		"http://127.0.0.1:8080/secret",
 		"http://169.254.169.254/latest/meta-data/",
 		"http://localhost:8317/v0/management/config",
+		"http://localhost:8317/v8/management/config",
 		"http://sub.localhost/secret",
 		"http://[::1]:8080/secret",
 		// Non-standard IPv4 literals (inet_aton / WHATWG forms) that proxies may resolve to loopback/metadata

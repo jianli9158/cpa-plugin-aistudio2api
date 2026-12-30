@@ -99,27 +99,99 @@ func (p *Plugin) handleCLIRun(raw []byte) (any, error) {
 	return pluginapi.CommandLineExecutionResponse{ExitCode: 0}, nil
 }
 
-func (p *Plugin) handleManagementRegister() (any, error) {
+func (p *Plugin) setResourceBasePath(rawPath string) {
+	cleaned := strings.TrimRight(strings.TrimSpace(rawPath), "/")
+	if cleaned == "" || !strings.HasPrefix(cleaned, "/") {
+		return
+	}
+	p.excludedMu.Lock()
+	p.resourceBasePath = cleaned
+	p.excludedMu.Unlock()
+}
+
+func (p *Plugin) resourceBasePathOrDefault() string {
+	p.excludedMu.RLock()
+	base := p.resourceBasePath
+	p.excludedMu.RUnlock()
+	if base != "" {
+		return base
+	}
+	return "/v0/resource/plugins/" + PluginID
+}
+
+func (p *Plugin) isResourceRequestPath(path string) bool {
+	if path == "/accounts" || path == "/" {
+		return true
+	}
+	for _, prefix := range []string{
+		"/v0/resource/plugins/" + PluginID,
+		"/v8/resource/plugins/" + PluginID,
+		p.resourceBasePathOrDefault(),
+	} {
+		if prefix != "" && (path == prefix || strings.HasPrefix(path, prefix+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizePluginManagementPath strips any host management prefix (/v8/management/plugin-routes/<id>,
+// /v8/management, or /v0/management) so handlers dispatch uniformly on canonical /aistudio2api/... paths.
+func normalizePluginManagementPath(path string) string {
+	cleaned := strings.TrimRight(strings.TrimSpace(path), "/")
+	if cleaned == "" {
+		return "/"
+	}
+	for _, prefix := range []string{
+		"/v8/management/plugin-routes/" + PluginID,
+		"/v8/management",
+		"/v0/management",
+	} {
+		if strings.HasPrefix(cleaned, prefix+"/") {
+			return strings.TrimPrefix(cleaned, prefix)
+		}
+	}
+	return cleaned
+}
+
+func (p *Plugin) handleManagementRegister(raw []byte) (any, error) {
+	if len(raw) > 0 {
+		var regReq struct {
+			BasePath              string `json:"BasePath"`
+			BasePathSnake         string `json:"base_path"`
+			ResourceBasePath      string `json:"ResourceBasePath"`
+			ResourceBasePathSnake string `json:"resource_base_path"`
+		}
+		if json.Unmarshal(raw, &regReq) == nil {
+			resBase := strings.TrimSpace(regReq.ResourceBasePath)
+			if resBase == "" {
+				resBase = strings.TrimSpace(regReq.ResourceBasePathSnake)
+			}
+			if resBase != "" {
+				p.setResourceBasePath(resBase)
+			}
+		}
+	}
 	return rpcManagementRegistrationResponse{
 		Routes: []pluginapi.ManagementRoute{
-			{Method: http.MethodGet, Path: "/v0/management/aistudio2api/status", Description: "Get AIStudio2API runtime status, accounts, models, and cooldowns"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/service/start", Description: "Start AIStudio2API generation service and SpiderMonkey WAA workers"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/service/stop", Description: "Stop AIStudio2API generation service"},
-			{Method: http.MethodGet, Path: "/v0/management/aistudio2api/accounts", Description: "List AIStudio2API accounts"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts", Description: "Import AIStudio2API account from Cookie header or StorageState JSON"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/login-browser", Description: "Launch local isolated browser (Camoufox if installed, else Chrome) to sign in to Google AI Studio and auto-import account"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/relogin", Description: "Re-authenticate an existing AIStudio2API account via local isolated browser (Camoufox if installed, else Chrome)"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/verify", Description: "Open AI Studio verify-account page in isolated browser reusing the account's persisted fingerprint, proxy, and cookies"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/discover-cookies", Description: "Discover Google accounts inside pasted Cookie text"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/refresh", Description: "Refresh an account's model catalog and benefit tier"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/update", Description: "Update account settings (enabled, proxy, locale, timezone)"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/state", Description: "Set an account state to ready or disabled"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/delete", Description: "Delete an account"},
-			{Method: http.MethodGet, Path: "/v0/management/aistudio2api/accounts/exits", Description: "Inspect egress IP, country, timezone, and locale per configured proxy"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/accounts/sync-auth", Description: "Sync all AIStudio2API accounts to CLIProxyAPI auths/ directory"},
-			{Method: http.MethodPost, Path: "/v0/management/aistudio2api/cooldowns/clear", Description: "Clear account cooldowns"},
-			{Method: http.MethodGet, Path: "/v0/management/aistudio2api/models", Description: "List discovered AI Studio models"},
-			{Method: http.MethodGet, Path: "/v0/management/aistudio2api/logs", Description: "List recent AIStudio2API logs"},
+			{Method: http.MethodGet, Path: "/aistudio2api/status", Description: "Get AIStudio2API runtime status, accounts, models, and cooldowns"},
+			{Method: http.MethodPost, Path: "/aistudio2api/service/start", Description: "Start AIStudio2API generation service and SpiderMonkey WAA workers"},
+			{Method: http.MethodPost, Path: "/aistudio2api/service/stop", Description: "Stop AIStudio2API generation service"},
+			{Method: http.MethodGet, Path: "/aistudio2api/accounts", Description: "List AIStudio2API accounts"},
+			{Method: http.MethodPost, Path: "/aistudio2api/accounts", Description: "Import AIStudio2API account from Cookie header or StorageState JSON"},
+			{Method: http.MethodPost, Path: "/aistudio2api/accounts/login-browser", Description: "Launch local isolated browser (Camoufox if installed, else Chrome) to sign in to Google AI Studio and auto-import account"},
+			{Method: http.MethodPost, Path: "/aistudio2api/accounts/relogin", Description: "Re-authenticate an existing AIStudio2API account via local isolated browser (Camoufox if installed, else Chrome)"},
+			{Method: http.MethodPost, Path: "/aistudio2api/accounts/verify", Description: "Open AI Studio verify-account page in isolated browser reusing the account's persisted fingerprint, proxy, and cookies"},
+			{Method: http.MethodPost, Path: "/aistudio2api/accounts/discover-cookies", Description: "Discover Google accounts inside pasted Cookie text"},
+			{Method: http.MethodPost, Path: "/aistudio2api/accounts/refresh", Description: "Refresh an account's model catalog and benefit tier"},
+			{Method: http.MethodPost, Path: "/aistudio2api/accounts/update", Description: "Update account settings (enabled, proxy, locale, timezone)"},
+			{Method: http.MethodPost, Path: "/aistudio2api/accounts/state", Description: "Set an account state to ready or disabled"},
+			{Method: http.MethodPost, Path: "/aistudio2api/accounts/delete", Description: "Delete an account"},
+			{Method: http.MethodGet, Path: "/aistudio2api/accounts/exits", Description: "Inspect egress IP, country, timezone, and locale per configured proxy"},
+			{Method: http.MethodPost, Path: "/aistudio2api/accounts/sync-auth", Description: "Sync all AIStudio2API accounts to CLIProxyAPI auths/ directory"},
+			{Method: http.MethodPost, Path: "/aistudio2api/cooldowns/clear", Description: "Clear account cooldowns"},
+			{Method: http.MethodGet, Path: "/aistudio2api/models", Description: "List discovered AI Studio models"},
+			{Method: http.MethodGet, Path: "/aistudio2api/logs", Description: "List recent AIStudio2API logs"},
 		},
 		Resources: []pluginapi.ResourceRoute{
 			{
@@ -150,7 +222,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 	}
 
 	// Serve static Web Resource UI only (strictly passive HTML/CSS/JS per CPA Route Boundary policy)
-	if path == "/accounts" || path == "/" || strings.HasPrefix(path, "/v0/resource/plugins/aistudio2api") {
+	if p.isResourceRequestPath(path) {
 		return pluginapi.ManagementResponse{
 			StatusCode: http.StatusOK,
 			Headers: http.Header{
@@ -160,9 +232,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			Body: []byte(webUIDashboardHTML),
 		}, nil
 	}
-	if strings.HasPrefix(path, "/aistudio2api/") {
-		path = "/v0/management" + path
-	}
+	path = normalizePluginManagementPath(path)
 	rt, err := p.Runtime()
 	if err != nil {
 		return jsonManagementResponse(http.StatusInternalServerError, map[string]any{
@@ -172,9 +242,9 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 
 	ctx := p.pluginCtx()
 	switch {
-	case method == http.MethodGet && path == "/v0/management/aistudio2api/status":
+	case method == http.MethodGet && path == "/aistudio2api/status":
 		return p.buildStatusManagementResponse(rt), nil
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/service/start":
+	case method == http.MethodPost && path == "/aistudio2api/service/start":
 		status, err := rt.Admin.StartService(ctx)
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadGateway, map[string]any{"error": err.Error(), "status": status}), nil
@@ -185,7 +255,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"status": status}), nil
 
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/service/stop":
+	case method == http.MethodPost && path == "/aistudio2api/service/stop":
 		p.serviceStopped.Store(true)
 		status, err := rt.Admin.StopService(ctx)
 		if err != nil {
@@ -195,13 +265,13 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			p.setHostAuthFilesDisabled(rt, true)
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"status": status}), nil
-	case method == http.MethodGet && path == "/v0/management/aistudio2api/accounts":
+	case method == http.MethodGet && path == "/aistudio2api/accounts":
 		accounts, err := rt.Admin.Accounts(ctx)
 		if err != nil {
 			return jsonManagementResponse(http.StatusInternalServerError, map[string]any{"error": err.Error()}), nil
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"accounts": redactAdminAccounts(accounts)}), nil
-	case method == http.MethodGet && path == "/v0/management/aistudio2api/accounts/exits":
+	case method == http.MethodGet && path == "/aistudio2api/accounts/exits":
 		exits, err := rt.Admin.AccountExits(ctx)
 		if err != nil {
 			return jsonManagementResponse(http.StatusBadGateway, map[string]any{"error": err.Error()}), nil
@@ -211,7 +281,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"exits": exits}), nil
 
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/login-browser":
+	case method == http.MethodPost && path == "/aistudio2api/accounts/login-browser":
 		if !p.chromeLogin.TryLock() {
 			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "已有一个本机隔离登录窗口正在进行中，请在该窗口完成登录或关闭它后重试"}), nil
 		}
@@ -230,7 +300,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		_ = p.SyncAccountToHostAuth(req.HostCallbackID, created)
 		p.startRuntimeAsync(rt)
 		return jsonManagementResponse(http.StatusCreated, map[string]any{"account": redactAdminAccount(created)}), nil
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/relogin":
+	case method == http.MethodPost && path == "/aistudio2api/accounts/relogin":
 		if !p.chromeLogin.TryLock() {
 			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "已有一个本机隔离登录窗口正在进行中，请在该窗口完成登录或关闭它后重试"}), nil
 		}
@@ -290,7 +360,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		_ = p.SyncAccountToHostAuth(req.HostCallbackID, updated)
 		p.startRuntimeAsync(rt)
 		return jsonManagementResponse(http.StatusOK, map[string]any{"account": redactAdminAccount(updated)}), nil
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/verify":
+	case method == http.MethodPost && path == "/aistudio2api/accounts/verify":
 		if !p.chromeLogin.TryLock() {
 			return jsonManagementResponse(http.StatusConflict, map[string]any{"error": "已有一个本机隔离登录或验证窗口正在进行中，请在该窗口完成后重试"}), nil
 		}
@@ -318,7 +388,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			"account":               redactAdminAccount(verified),
 			"verification_required": verified.VerificationRequired,
 		}), nil
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/discover-cookies":
+	case method == http.MethodPost && path == "/aistudio2api/accounts/discover-cookies":
 		var input api.CookieImportInput
 		if err := json.Unmarshal(req.Body, &input); err != nil {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
@@ -329,7 +399,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"accounts": discovered}), nil
 
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts":
+	case method == http.MethodPost && path == "/aistudio2api/accounts":
 		var body struct {
 			Label        string                 `json:"label"`
 			Email        string                 `json:"email"`
@@ -378,7 +448,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		p.startRuntimeAsync(rt)
 		return jsonManagementResponse(http.StatusCreated, map[string]any{"account": redactAdminAccount(created)}), nil
 
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/refresh":
+	case method == http.MethodPost && path == "/aistudio2api/accounts/refresh":
 		var body struct {
 			AccountID string `json:"account_id"`
 		}
@@ -399,7 +469,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"models_count": len(models), "models": models}), nil
 
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/update":
+	case method == http.MethodPost && path == "/aistudio2api/accounts/update":
 		var body struct {
 			AccountID string  `json:"account_id"`
 			Note      *string `json:"note,omitempty"`
@@ -461,7 +531,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		_ = p.SyncAccountToHostAuth(req.HostCallbackID, updated)
 		return jsonManagementResponse(http.StatusOK, map[string]any{"account": redactAdminAccount(updated)}), nil
 
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/state":
+	case method == http.MethodPost && path == "/aistudio2api/accounts/state":
 		var body struct {
 			AccountID string `json:"account_id"`
 			State     string `json:"state"`
@@ -488,7 +558,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			p.startRuntimeAsync(rt)
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"account": redactAdminAccount(updated)}), nil
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/delete":
+	case method == http.MethodPost && path == "/aistudio2api/accounts/delete":
 		var body struct {
 			AccountID string `json:"account_id"`
 		}
@@ -501,7 +571,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 		p.RemoveAccountFromHostAuth(body.AccountID)
 		return jsonManagementResponse(http.StatusOK, map[string]any{"deleted": body.AccountID}), nil
 
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/accounts/sync-auth":
+	case method == http.MethodPost && path == "/aistudio2api/accounts/sync-auth":
 		accounts, err := rt.Admin.Accounts(ctx)
 		if err != nil {
 			return jsonManagementResponse(http.StatusInternalServerError, map[string]any{"error": err.Error()}), nil
@@ -520,7 +590,7 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			"errors": syncErrors,
 		}), nil
 
-	case method == http.MethodPost && path == "/v0/management/aistudio2api/cooldowns/clear":
+	case method == http.MethodPost && path == "/aistudio2api/cooldowns/clear":
 		var body struct {
 			AccountID string `json:"account_id"`
 			Scope     string `json:"scope"`
@@ -535,14 +605,14 @@ func (p *Plugin) handleManagementHandle(raw []byte) (any, error) {
 			return jsonManagementResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}), nil
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"cleared": true, "account_id": accountID}), nil
-	case method == http.MethodGet && path == "/v0/management/aistudio2api/models":
+	case method == http.MethodGet && path == "/aistudio2api/models":
 		models, err := rt.Admin.CatalogModels(ctx)
 		if err != nil || len(models) == 0 {
 			models = p.collectRawCatalogModels("")
 		}
 		return jsonManagementResponse(http.StatusOK, map[string]any{"models": models}), nil
 
-	case method == http.MethodGet && path == "/v0/management/aistudio2api/logs":
+	case method == http.MethodGet && path == "/aistudio2api/logs":
 		limit := 0
 		if vals := req.Query["limit"]; len(vals) > 0 {
 			limit, _ = strconv.Atoi(strings.TrimSpace(vals[0]))
