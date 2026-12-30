@@ -27,7 +27,7 @@
 - **进程内 SpiderMonkey BotGuard WAA 引擎**：直接将 Firefox 159 SpiderMonkey C++ 引擎静态链接进动态库（`.dylib` / `.so` / `.dll`），在 CLIProxyAPI 进程内毫秒级完成 Google BotGuard WAA 字节码解释与签名生成，推理期无需任何外部浏览器。
 - **本机 Camoufox 指纹隔离登录（零下载 + 自动回退 Chrome）**：登录/重登账户时自动只读识别本机已安装的 Camoufox（支持独立版 AIStudio2API 桌面端目录、系统应用目录、Python/Playwright 缓存、`PATH` 与自定义 `camoufox_path`），为每个账户生成独立的 `camoufox-fingerprint.json`（UA / WebGL / 字体 / 语音 / 时区 / 临时 Profile）并与 SpiderMonkey 运行时共享；本机未安装 Camoufox 或启动失败时自动回退本机 Chrome 独立窗口，严格遵循插件商店规范绝不自动下载外部二进制。
 - **Playground + Build 通道完整支持**：
-  - **Playground 通道**（`MakerSuiteService/GenerateContent`）：支持 `gemini-3.8-flash`、`gemini-4-argon`、`gemini-2.5-pro`、`gemini-2.5-flash`、Imagen、Veo、TTS、Decision 等全部模型及思考等级后缀（`-minimal` / `-low` / `-medium` / `-high` / `-xhigh` / `-max`）。
+  - **Playground 通道**（`MakerSuiteService/GenerateContent`）：支持 `gemini-3.8-flash`、`gemini-4-argon`、`gemini-2.5-pro`、`gemini-2.5-flash`、Imagen、Veo、TTS、Decision 等全部模型及思考等级后缀（同时支持 CPA 括号语法 `(minimal)` / `(low)` / `(medium)` / `(high)` / `(xhigh)` / `(max)` / `(<预算token数>)` 与连字符简写 `-minimal` / `-low` / `-medium` / `-high` / `-xhigh` / `-max`；若某模型上游目录不提供 `minimal` 档，如 `gemini-3.8-flash`，则自动对齐至其支持的最低档 `low`）。
   - **Build 代理通道**：支持 Build 代理通道与隐藏模型发现；高风控 `-build` 代码助手模型默认受保护禁用，需设置 `enable_assistant_models: true` 才会开放目录与路由。
 - **四协议原生输入输出**：同时支持 `chat-completions`（OpenAI Chat）、`responses`（OpenAI Responses）、`anthropic`（Claude Messages）与 `gemini`（Google Gemini Native）请求/流式响应。
 - **全套 CLIProxyAPI 插件能力接入（9 大能力）**：
@@ -66,12 +66,12 @@ flowchart LR
 
 ### 方式二：从 GitHub Releases 下载预编译包
 1. 前往 [Releases](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases) 下载对应平台的压缩包：
-   - macOS Apple Silicon: `aistudio2api_1.4.1_darwin_arm64.zip`
-   - macOS Intel: `aistudio2api_1.4.1_darwin_amd64.zip`
-   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.4.1_linux_amd64.zip`
-   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.4.1_linux_arm64.zip`
-   - Windows x86_64: `aistudio2api_1.4.1_windows_amd64.zip`
-   - Windows ARM64: `aistudio2api_1.4.1_windows_arm64.zip`
+   - macOS Apple Silicon: `aistudio2api_1.4.2_darwin_arm64.zip`
+   - macOS Intel: `aistudio2api_1.4.2_darwin_amd64.zip`
+   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.4.2_linux_amd64.zip`
+   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.4.2_linux_arm64.zip`
+   - Windows x86_64: `aistudio2api_1.4.2_windows_amd64.zip`
+   - Windows ARM64: `aistudio2api_1.4.2_windows_arm64.zip`
 2. 解压出动态库文件（`aistudio2api.dylib` / `aistudio2api.so` / `aistudio2api.dll`），放入 CLIProxyAPI 的插件目录：
    ```text
    plugins/<goos>/<goarch>/aistudio2api.{dylib,so,dll}
@@ -228,7 +228,7 @@ plugins:
 打开插件内置管理面板（浏览器访问 `http://127.0.0.1:8317/v0/resource/plugins/aistudio2api/accounts`，或在管理中心点击 **「插件 -> AI Studio (WAA)」**）：
 - 顶部徽章会实时显示当前生效的登录引擎（如 `登录隔离: Camoufox 159.0-beta.44-stealth.2` 或 `登录回退: Chrome`）；
 - 点击隔离登录按钮（或命令行运行 `cli-proxy-api --aistudio2api-login`）即可弹出独立浏览器窗口完成登录；
-- 对已有账户点击列表中的 **「无痕重登」** 即可复用该账户持久化的 `camoufox-fingerprint.json`、代理与地域/时区指纹一键刷新凭证；
+- 对已有账户点击列表中的 **「隔离重登」** 即可复用该账户持久化的 `camoufox-fingerprint.json`、代理、地域/时区指纹及已有登录信息（Cookie / localStorage）一键刷新凭证；
 - 当账号触发官网 `verify-account` 安全/扫码验证时，点击账户行的 **「同指纹验证」**（`/v0/management/aistudio2api/accounts/verify`）将复用该账号同一份持久化指纹与代理，并**自动注入该号已有 Cookie / localStorage** 直接打开官网验证页，验证通过后自动轮询回写新 Cookie 并恢复就绪。
 
 ### 方式三：手动粘贴 Cookie / StorageState 导入（适用于无桌面环境或远程服务器）

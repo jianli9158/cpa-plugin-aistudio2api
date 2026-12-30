@@ -2,6 +2,7 @@ package cpa_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -200,8 +201,11 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Fatalf("management.handle UI failed: %v", err)
 	}
 	uiResp := uiRes.(pluginapi.ManagementResponse)
-	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiResp.Body), "启动本机 Chrome 无痕登录") {
+	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiResp.Body), "启动本机 Chrome 隔离登录") || !strings.Contains(string(uiResp.Body), "隔离重登") {
 		t.Fatalf("unexpected UI response: status=%d len=%d", uiResp.StatusCode, len(uiResp.Body))
+	}
+	if strings.Contains(string(uiResp.Body), "无痕重登") {
+		t.Fatalf("resource UI page must use 隔离重登 instead of 无痕重登")
 	}
 	if strings.Contains(string(uiResp.Body), "autologin") || strings.Contains(string(uiResp.Body), "URLSearchParams(window.location.search)") {
 		t.Fatalf("resource UI page must not auto-trigger actions or read credentials from URL query parameters")
@@ -1097,7 +1101,7 @@ func TestWebUISessionStorageLogsLimitAndHostLogBridge(t *testing.T) {
 		t.Fatalf("plugin.register failed: %v", err)
 	}
 
-	// 1. Verify WebUI strictly uses sessionStorage (never localStorage.setItem), visibility throttling, and ?limit=80
+	// 1. Verify WebUI persists management keys across disable/enable via localStorage + sessionStorage, uses 隔离重登, visibility throttling, and ?limit=80
 	uiReq, _ := json.Marshal(pluginapi.ManagementRequest{
 		Method: http.MethodGet,
 		Path:   "/v0/resource/plugins/aistudio2api/accounts",
@@ -1107,10 +1111,10 @@ func TestWebUISessionStorageLogsLimitAndHostLogBridge(t *testing.T) {
 		t.Fatalf("webui handle failed: %v", err)
 	}
 	uiHTML := string(uiRes.(pluginapi.ManagementResponse).Body)
-	if strings.Contains(uiHTML, "localStorage.setItem") {
-		t.Fatal("webui.html must not persist management keys in localStorage")
+	if strings.Contains(uiHTML, "无痕重登") {
+		t.Fatal("webui.html must use 隔离重登 instead of 无痕重登")
 	}
-	for _, needle := range []string{"sessionStorage.setItem", "document.hidden", "visibilitychange", "/v0/management/aistudio2api/logs?limit=80"} {
+	for _, needle := range []string{"localStorage.setItem('cpa_aistudio2api_key'", "sessionStorage.setItem('cpa_aistudio2api_key'", "隔离重登", "document.hidden", "visibilitychange", "/v0/management/aistudio2api/logs?limit=80"} {
 		if !strings.Contains(uiHTML, needle) {
 			t.Fatalf("expected %q in webui.html", needle)
 		}
@@ -1718,8 +1722,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.4.1" {
-		t.Fatalf("expected plugin version 1.4.1, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.4.2" {
+		t.Fatalf("expected plugin version 1.4.2, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -2550,4 +2554,359 @@ func TestSchedulerAcrossPrioritiesAndMixedProviderFailover(t *testing.T) {
 			t.Fatalf("expected stopped plugin on solo route to reject with 503 service_stopped, got %+v", soloResp)
 		}
 	})
+}
+
+func TestHyphenThinkingSuffixRoutingAndLowercaseThinkingLevels(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+
+	p := cpa.NewPlugin(nil)
+	defer func() {
+		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
+	}()
+
+	cfgYAML := []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\nroute_unprefixed_models: true\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() failed: %v", err)
+	}
+	// Seed one ready account with uppercase ThinkingLevels (matching real ListModels output)
+	acc := &aistudio.Account{
+		ID:     "think@example.com",
+		State:  aistudio.AccountReady,
+		Config: aistudio.AccountConfig{Label: "think@example.com", Enabled: true},
+		Models: []aistudio.Model{
+			{
+				ID:             "gemini-3.8-flash",
+				Name:           "Gemini 3.8 Flash",
+				Methods:        []string{"generateContent", "streamGenerateContent"},
+				ThinkingLevels: []string{"LOW", "MEDIUM", "HIGH"},
+				Capabilities:   map[string]bool{"thinking": true, "google_search": true},
+			},
+			{
+				ID:             "gemini-4-neon",
+				Name:           "Gemini 4 Neon",
+				Methods:        []string{"generateContent", "streamGenerateContent"},
+				ThinkingLevels: []string{"LOW", "MEDIUM", "HIGH", "EXTRA_HIGH"},
+				Capabilities:   map[string]bool{"thinking": true, "search": true},
+			},
+		},
+	}
+	if err := rt.Pool().Add(acc); err != nil {
+		t.Fatalf("pool.Add failed: %v", err)
+	}
+
+	// Verify ThinkingSupport.Levels are normalized to lowercase in model.for_auth
+	forAuthReq, _ := json.Marshal(pluginapi.AuthModelRequest{
+		AuthProvider: "aistudio2api",
+		Metadata:     map[string]any{"account_id": "think@example.com"},
+	})
+	forAuthRes, err := p.HandleMethod(pluginabi.MethodModelForAuth, forAuthReq)
+	if err != nil {
+		t.Fatalf("model.for_auth failed: %v", err)
+	}
+	var flashModel *pluginapi.ModelInfo
+	hasFlashSearch := false
+	for _, m := range forAuthRes.(pluginapi.ModelResponse).Models {
+		if m.ID == "gemini-3.8-flash" {
+			mc := m
+			flashModel = &mc
+		}
+		if m.ID == "gemini-3.8-flash-search" {
+			hasFlashSearch = true
+		}
+	}
+	if flashModel == nil || flashModel.Thinking == nil || !slices.Equal(flashModel.Thinking.Levels, []string{"low", "medium", "high"}) {
+		t.Fatalf("expected lowercased Thinking.Levels [low medium high], got %+v", flashModel)
+	}
+	if !hasFlashSearch {
+		t.Fatalf("expected gemini-3.8-flash-search registered when capability google_search is set")
+	}
+
+	route := func(model string, providers ...string) pluginapi.ModelRouteResponse {
+		req, _ := json.Marshal(pluginapi.ModelRouteRequest{RequestedModel: model, AvailableProviders: providers})
+		res, err := p.HandleMethod(pluginabi.MethodModelRoute, req)
+		if err != nil {
+			t.Fatalf("model.route(%q) failed: %v", model, err)
+		}
+		return res.(pluginapi.ModelRouteResponse)
+	}
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"gemini-3.8-flash-minimal", "gemini-3.8-flash(minimal)"},
+		{"gemini-3.8-flash-low", "gemini-3.8-flash(low)"},
+		{"gemini-3.8-flash-medium", "gemini-3.8-flash(medium)"},
+		{"gemini-3.8-flash-high", "gemini-3.8-flash(high)"},
+		{"gemini-4-neon-xhigh", "gemini-4-neon(xhigh)"},
+		{"gemini-4-neon-max", "gemini-4-neon(max)"},
+		{"aistudio/gemini-3.8-flash-minimal", "gemini-3.8-flash(minimal)"},
+		{"gemini-3.8-flash-minimal-search", "gemini-3.8-flash-search(minimal)"},
+		{"gemini-3.8-flash-search-minimal", "gemini-3.8-flash-search(minimal)"},
+		{"gemini-3.8-flash-minimal[1m]", "gemini-3.8-flash(minimal)"},
+	}
+	for _, tc := range cases {
+		got := route(tc.in)
+		if !got.Handled || got.TargetModel != tc.want {
+			t.Fatalf("route(%q) = %+v, want Handled=true TargetModel=%q", tc.in, got, tc.want)
+		}
+		// Must also route via TargetProvider when host passes non-empty AvailableProviders (real CPA behavior)
+		gotHosted := route(tc.in, "aistudio2api", "antigravity")
+		if !gotHosted.Handled || gotHosted.TargetKind != pluginapi.ModelRouteTargetProvider || gotHosted.Target != "aistudio2api" || gotHosted.TargetModel != tc.want {
+			t.Fatalf("route(%q, hosted) = %+v, want Handled=true TargetKind=provider Target=aistudio2api TargetModel=%q", tc.in, gotHosted, tc.want)
+		}
+	}
+
+	// Ordinary unprefixed base model must still defer when AvailableProviders is non-empty (no hijacking other providers)
+	if baseHosted := route("gemini-3.8-flash", "aistudio2api", "antigravity"); baseHosted.Handled {
+		t.Fatalf("expected plain base model with AvailableProviders to defer to host, got %+v", baseHosted)
+	}
+
+	// Unknown base with hyphen suffix must not be hijacked
+	if unknown := route("unknown-model-minimal", "aistudio2api", "antigravity"); unknown.Handled {
+		t.Fatalf("expected unknown model with hyphen suffix to remain unhandled, got %+v", unknown)
+	}
+
+	// Excluded base model must also block its hyphenated thinking variant
+	exclForAuthReq, _ := json.Marshal(pluginapi.AuthModelRequest{
+		AuthProvider: "aistudio2api",
+		Metadata:     map[string]any{"account_id": "think@example.com"},
+		Host: pluginapi.HostConfigSummary{
+			ExcludedModels: map[string][]string{"aistudio2api": {"gemini-3.8-flash"}},
+		},
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodModelForAuth, exclForAuthReq); err != nil {
+		t.Fatalf("model.for_auth exclusion setup failed: %v", err)
+	}
+	if blocked := route("gemini-3.8-flash-minimal", "aistudio2api"); blocked.Handled {
+		t.Fatalf("expected excluded base model to block hyphenated variant, got %+v", blocked)
+	}
+	if allowed := route("gemini-4-neon-high", "aistudio2api"); !allowed.Handled || allowed.TargetModel != "gemini-4-neon(high)" {
+		t.Fatalf("expected non-excluded model to still route, got %+v", allowed)
+	}
+}
+
+func TestSearchAliasOnlyRegisteredForPrimaryGeminiModels(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("HOME", dataDir)
+	t.Setenv("USERPROFILE", dataDir)
+
+	p := cpa.NewPlugin(nil)
+	defer func() { _, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil) }()
+
+	cfgYAML := []byte("data_dir: \"" + filepath.ToSlash(dataDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() failed: %v", err)
+	}
+	acc := &aistudio.Account{
+		ID:     "searchfilter@example.com",
+		State:  aistudio.AccountReady,
+		Config: aistudio.AccountConfig{Label: "searchfilter@example.com", Enabled: true},
+		Models: []aistudio.Model{
+			// Primary Gemini chat models -> SHOULD get -search
+			{ID: "gemini-4-neon", Name: "Gemini Neon", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemini-4-hydrogen", Name: "Gemini Hydrogen", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemini-4-carbon", Name: "Gemini Carbon", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemini-helium", Name: "Gemini Helium", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemini-3.8-flash", Name: "Gemini 3.8 Flash", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemini-3.6-flash", Name: "Gemini 3.6 Flash", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemini-3.1-pro-preview", Name: "Gemini 3.1 Pro Preview", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+
+			// Non-primary / specialized / duplicate models -> base kept, NO -search
+			{ID: "gemini-3-flash-preview", Name: "Gemini 3 Flash Preview", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemini-3.5-flash-lite", Name: "Gemini 3.5 Flash Lite", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemini-3.1-flash-lite", Name: "Gemini 3.1 Flash Lite", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemini-pro-latest", Name: "Gemini Pro Latest", Methods: []string{"generateContent"}, Details: &aistudio.ModelDetails{Alias: "Points to gemini-3.1-pro-preview"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemini-flash-latest", Name: "Gemini Flash Latest", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemini-3.1-flash-image", Name: "Nano Banana 2", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "image_route": true, "google_search": true}},
+			{ID: "gemini-nano-banana-3", Name: "Nano Banana 3", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "image_route": true, "google_search": true}},
+			{ID: "deep-research-preview-04-2026", Name: "Deep Research Preview", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true, "interaction_agent": true, "interaction_task": true}},
+			{ID: "antigravity-preview-09-2026", Name: "Antigravity Agent Preview", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true, "interaction_agent": true, "interaction_task": true}},
+			{ID: "gemini-robotics-er-2-preview", Name: "Gemini Robotics-ER 2 Preview", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+			{ID: "gemma-4-31b-it", Name: "Gemma 4 31B IT", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "google_search": true}},
+		},
+	}
+	if err := rt.Pool().Add(acc); err != nil {
+		t.Fatalf("pool.Add failed: %v", err)
+	}
+
+	forAuthReq, _ := json.Marshal(pluginapi.AuthModelRequest{
+		AuthProvider: "aistudio2api",
+		Metadata:     map[string]any{"account_id": "searchfilter@example.com"},
+	})
+	res, err := p.HandleMethod(pluginabi.MethodModelForAuth, forAuthReq)
+	if err != nil {
+		t.Fatalf("model.for_auth failed: %v", err)
+	}
+	gotIDs := make(map[string]bool)
+	for _, m := range res.(pluginapi.ModelResponse).Models {
+		gotIDs[m.ID] = true
+	}
+
+	wantSearch := []string{
+		"gemini-4-neon-search",
+		"gemini-4-hydrogen-search",
+		"gemini-4-carbon-search",
+		"gemini-helium-search",
+		"gemini-3.8-flash-search",
+		"gemini-3.6-flash-search",
+		"gemini-3.1-pro-preview-search",
+	}
+	for _, id := range wantSearch {
+		if !gotIDs[id] {
+			t.Fatalf("expected primary search alias %q to be registered", id)
+		}
+	}
+
+	forbidSearch := []string{
+		"gemini-3-flash-preview-search",
+		"gemini-3.5-flash-lite-search",
+		"gemini-3.1-flash-lite-search",
+		"gemini-pro-latest-search",
+		"gemini-flash-latest-search",
+		"gemini-3.1-flash-image-search",
+		"gemini-nano-banana-3-search",
+		"deep-research-preview-04-2026-search",
+		"antigravity-preview-09-2026-search",
+		"gemini-robotics-er-2-preview-search",
+		"gemma-4-31b-it-search",
+	}
+	for _, id := range forbidSearch {
+		if gotIDs[id] {
+			t.Fatalf("did not expect non-primary search alias %q to be registered", id)
+		}
+		base := strings.TrimSuffix(id, "-search")
+		if !gotIDs[base] {
+			t.Fatalf("expected base model %q to remain registered", base)
+		}
+	}
+}
+
+func TestMethodMismatchReturns400AndDefaultFirstEventTimeout(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+
+	// 1. Default first_event_timeout should be "45" (protects against upstream silent hangs),
+	//    while explicit "off" remains honored.
+	_, defaultCfg, err := cpa.ParsePluginConfig([]byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\n"))
+	if err != nil {
+		t.Fatalf("ParsePluginConfig(default) failed: %v", err)
+	}
+	if defaultCfg.FirstEventTimeout != "45" {
+		t.Fatalf("expected default FirstEventTimeout=\"45\", got %q", defaultCfg.FirstEventTimeout)
+	}
+	_, offCfg, err := cpa.ParsePluginConfig([]byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nfirst_event_timeout: \"off\"\n"))
+	if err != nil {
+		t.Fatalf("ParsePluginConfig(off) failed: %v", err)
+	}
+	if offCfg.FirstEventTimeout != "off" {
+		t.Fatalf("expected explicit FirstEventTimeout=\"off\", got %q", offCfg.FirstEventTimeout)
+	}
+
+	// 2. Calling OpenAI Chat (generateContent) on createDecision-only gemini-decision-1
+	//    must return HTTP 400 (non-retryable) so CPA host does NOT poison account cooldowns.
+	accDir := filepath.Join(tmpDir, "accounts", "decision@example.com")
+	if err := os.MkdirAll(accDir, 0o700); err != nil {
+		t.Fatalf("mkdir account dir: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(accDir, "account.json"), []byte(`{"label":"decision@example.com","enabled":true,"locale":"en-US","timezone":"UTC"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(accDir, "storage-state.json"), []byte(`{"cookies":[{"name":"SAPISID","value":"123","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-1PAPISID","value":"456","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-3PAPISID","value":"789","domain":".google.com","path":"/","expires":-1}]}`), 0o600)
+	decisionRow := make([]any, 65)
+	decisionRow[0] = "models/gemini-decision-1"
+	decisionRow[3] = "Gemini Decision 1"
+	decisionRow[7] = []string{"createDecision"}
+	flashRow := make([]any, 65)
+	flashRow[0] = "models/gemini-3.8-flash"
+	flashRow[3] = "Gemini 3.8 Flash"
+	flashRow[7] = []string{"generateContent", "streamGenerateContent"}
+	flashRow[64] = []int{1}
+	listModelsBytes, _ := json.Marshal([]any{[]any{decisionRow, flashRow}})
+	catalogBytes, _ := json.Marshal(map[string]any{
+		"list_models": json.RawMessage(listModelsBytes),
+		"synced_at":   time.Now().UTC().Format(time.RFC3339),
+	})
+	_ = os.WriteFile(filepath.Join(accDir, "catalog.json"), catalogBytes, 0o600)
+	rtStateBytes, _ := json.Marshal(map[string]any{
+		"benefit_tier":        aistudio.BenefitTierPro,
+		"catalog_fingerprint": "test-cached-decision-catalog",
+	})
+	_ = os.WriteFile(filepath.Join(accDir, "runtime-state.json"), rtStateBytes, 0o600)
+
+	p := cpa.NewPlugin(nil)
+	defer func() { _, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil) }()
+
+	cfgYAML := []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatalf("Runtime() failed: %v", err)
+	}
+	if _, err := rt.Admin.StartService(t.Context()); err != nil {
+		t.Fatalf("StartService failed: %v", err)
+	}
+
+	chatBody := []byte(`{"model":"gemini-decision-1","messages":[{"role":"user","content":"hello"}]}`)
+	execReq, _ := json.Marshal(map[string]any{
+		"model":           "gemini-decision-1",
+		"format":          "chat-completions",
+		"payload":         chatBody,
+		"auth_metadata":   map[string]any{"account_id": "decision@example.com"},
+		"auth_attributes": map[string]string{"account_id": "decision@example.com"},
+	})
+	_, execErr := p.HandleMethod(pluginabi.MethodExecutorExecute, execReq)
+	if execErr == nil {
+		t.Fatalf("expected error when invoking Chat on gemini-decision-1")
+	}
+	var abiErr *pluginabi.Error
+	if !errors.As(execErr, &abiErr) {
+		t.Fatalf("expected *pluginabi.Error, got %T: %v", execErr, execErr)
+	}
+	if abiErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for method mismatch on gemini-decision-1 (must not be 404), got status=%d code=%q msg=%q", abiErr.HTTPStatus, abiErr.Code, abiErr.Message)
+	}
+	if abiErr.Retryable {
+		t.Fatalf("expected method mismatch error Retryable=false, got true")
+	}
+
+	// 3. Truly unknown model still returns 404 Not Found.
+	missingBody := []byte(`{"model":"nonexistent-model-xyz","messages":[{"role":"user","content":"hello"}]}`)
+	missingReq, _ := json.Marshal(map[string]any{
+		"model":           "nonexistent-model-xyz",
+		"format":          "chat-completions",
+		"payload":         missingBody,
+		"auth_metadata":   map[string]any{"account_id": "decision@example.com"},
+		"auth_attributes": map[string]string{"account_id": "decision@example.com"},
+	})
+	_, missingErr := p.HandleMethod(pluginabi.MethodExecutorExecute, missingReq)
+	var missingABIErr *pluginabi.Error
+	if !errors.As(missingErr, &missingABIErr) || missingABIErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected HTTP 404 for unknown model, got %+v (%v)", missingABIErr, missingErr)
+	}
 }

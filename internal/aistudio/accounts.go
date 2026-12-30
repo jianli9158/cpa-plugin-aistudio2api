@@ -69,6 +69,8 @@ var (
 	ErrInvalidArgument = errors.New("AI Studio 请求参数无效")
 	// ErrModelNotFound 表示实时目录中不存在请求模型
 	ErrModelNotFound = errors.New("AI Studio 实时目录中没有请求模型")
+	// ErrModelMethodNotSupported 表示实时目录中存在该模型，但不支持当前请求的接口方法（例如对 decision 模型发起 generateContent）
+	ErrModelMethodNotSupported = errors.New("AI Studio model does not support the requested method")
 	// ErrNoEligibleAccount 表示没有账户具备请求所需能力
 	ErrNoEligibleAccount = errors.New("没有符合条件的 AI Studio 账户")
 	// errNoAccounts 表示账户池中没有任何账户
@@ -85,7 +87,7 @@ var (
 	ErrResourceNotFound = errors.New("资源账户映射不存在")
 )
 
-// modelMethodError 表示实时目录中有该模型，但它没有提供请求的方法，按 ErrModelNotFound 处理
+// modelMethodError 表示实时目录中有该模型，但它没有提供请求的方法（客户端协议/端点误用，应返回 400 而非 404）
 type modelMethodError struct {
 	Model  string
 	Method string
@@ -95,9 +97,9 @@ func (e *modelMethodError) Error() string {
 	return fmt.Sprintf("模型 %s 不支持 %s 方法，可调用 ListModels 查看各模型支持的方法", e.Model, e.Method)
 }
 
-// Is 让 modelMethodError 与 ErrModelNotFound 等价
+// Is 同时匹配 ErrModelMethodNotSupported（HTTP 400）与 ErrModelNotFound（兼容既有内部判断）
 func (e *modelMethodError) Is(target error) bool {
-	return target == ErrModelNotFound
+	return target == ErrModelMethodNotSupported || target == ErrModelNotFound
 }
 
 // AllCoolingError 表示请求的全部候选账户都在冷却且不会很快恢复

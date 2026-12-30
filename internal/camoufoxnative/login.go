@@ -18,17 +18,22 @@ import (
 // ErrNoDisplay 表示当前无图形界面，无法启动交互式桌面浏览器窗口
 var ErrNoDisplay = errors.New("当前环境没有图形界面（缺少 DISPLAY / WAYLAND_DISPLAY），无法打开 Camoufox 登录窗口")
 
-// LoginOptions 配置本地隔离 Camoufox 登录环境
+// LoginOptions 配置本地隔离 Camoufox 登录环境；
+// ReuseSession 为真且传入 StorageStateJSON 时会预先恢复已有账户 Cookie / localStorage 复用登录态
 type LoginOptions struct {
-	ExecutablePath string
-	Build          BuildInfo
-	Directory      string
-	Locale         string
-	Timezone       string
-	Proxy          string
-	ProxyBypass    string
-	Timeout        time.Duration
-	Log            io.Writer
+	ExecutablePath   string
+	Build            BuildInfo
+	Directory        string
+	Email            string
+	AuthUser         int
+	StorageStateJSON []byte
+	ReuseSession     bool
+	Locale           string
+	Timezone         string
+	Proxy            string
+	ProxyBypass      string
+	Timeout          time.Duration
+	Log              io.Writer
 }
 
 // LoginResult 记录隔离 Camoufox 导出的认证状态与元数据
@@ -198,7 +203,13 @@ func Login(ctx context.Context, options LoginOptions) (result LoginResult, err e
 	}
 	options.ExecutablePath = build.Path
 
-	session, err := startLoginSession(loginCtx, options, build, storageState{}, aiStudioOrigin+"/prompts/new_chat")
+	var initialState storageState
+	if options.ReuseSession && len(options.StorageStateJSON) > 0 {
+		_ = json.Unmarshal(options.StorageStateJSON, &initialState)
+	}
+	startURL := loginStartURL(options.Email, options.AuthUser, options.ReuseSession, len(initialState.Cookies) > 0)
+
+	session, err := startLoginSession(loginCtx, options, build, initialState, startURL)
 	if err != nil {
 		if exited := loginBrowserExit(err); exited != nil {
 			return LoginResult{}, &LaunchError{Err: exited}
@@ -218,14 +229,19 @@ func Login(ctx context.Context, options LoginOptions) (result LoginResult, err e
 		err = errors.Join(err, closeErr)
 	}()
 
-	origins := make(map[string]storageOrigin)
+	origins := make(map[string]storageOrigin, len(initialState.Origins))
+	for _, origin := range initialState.Origins {
+		if origin.Origin != "" {
+			origins[origin.Origin] = origin
+		}
+	}
 	inspect, err := session.waitLogin(loginCtx, origins)
 	if err != nil {
 		return LoginResult{}, err
 	}
 
 	email := strings.ToLower(strings.TrimSpace(inspect.Email))
-	driveErr := session.authorizeDrive(loginCtx, email, inspect.AccessTokenStatus)
+	driveErr := session.authorizeDriveForAuthUser(loginCtx, email, inspect.AccessTokenStatus, options.AuthUser)
 	if err := loginCtx.Err(); err != nil {
 		return LoginResult{}, err
 	}
@@ -317,6 +333,34 @@ func Verify(ctx context.Context, options VerifyOptions) (bool, error) {
 		return true, nil
 	}
 	return pending, verifyErr
+}
+
+// NewChatURLForAuthUser 返回按会话 authUser 构造的 AI Studio 新建对话页地址
+func NewChatURLForAuthUser(authUser int) string {
+	if authUser > 0 {
+		return fmt.Sprintf("%s/u/%d/prompts/new_chat", aiStudioOrigin, authUser)
+	}
+	return aiStudioOrigin + "/prompts/new_chat"
+}
+
+// LibraryURLForAuthUser 返回按会话 authUser 构造的 AI Studio Library 页地址
+func LibraryURLForAuthUser(authUser int) string {
+	if authUser > 0 {
+		return fmt.Sprintf("%s/u/%d/library", aiStudioOrigin, authUser)
+	}
+	return aiStudioOrigin + "/library"
+}
+
+func loginStartURL(email string, authUser int, reuseSession bool, hasCookies bool) string {
+	target := NewChatURLForAuthUser(authUser)
+	email = strings.TrimSpace(email)
+	if reuseSession && !hasCookies && strings.Contains(email, "@") {
+		encodedTarget := url.QueryEscape(target)
+		return "https://accounts.google.com/ServiceLogin?continue=" + encodedTarget +
+			"&followup=" + encodedTarget +
+			"&ltmpl=aistudio&Email=" + url.QueryEscape(email)
+	}
+	return target
 }
 
 // VerificationURLForAuthUser 返回按会话 authUser 构造的 AI Studio 验证页地址

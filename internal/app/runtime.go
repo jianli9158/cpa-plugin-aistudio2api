@@ -3043,9 +3043,15 @@ func (service *trackedService) generatePrepared(
 	base := members[0]
 	request := base.request
 	requestedAccountID := strings.TrimSpace(request.AccountID)
+	softPinned := requestedAccountID != "" && strings.EqualFold(requestedAccountID, PinnedAccountIDFromContext(requestCtx))
+	if softPinned {
+		// CPA 软绑定首轮通过 selectionAccountID 优先命中指定账户；清除 contextAccount 避免
+		// 首事件超时换号或跨号对冲时被 ScopedSelection 锁死在已失败/卡死的单账户上。
+		requestCtx = aistudio.ContextWithAccount(requestCtx, "")
+	}
 	modelID := base.modelID
-	unbound := requestedAccountID == "" && resourceID == ""
-	fileBound := requestedAccountID == "" && resourceID != ""
+	unbound := (requestedAccountID == "" || softPinned) && resourceID == ""
+	fileBound := (requestedAccountID == "" || softPinned) && resourceID != ""
 	retry := &generateRetry{maxAttempts: 1, recoveredWorker: make(map[string]struct{}), buildOnly: base.buildOnly, continuesInteraction: request.PreviousInteractionID != ""}
 	if unbound || fileBound {
 		retry.maxAttempts = max(len(service.pool.EnabledAccounts()), 1)
@@ -3073,6 +3079,9 @@ func (service *trackedService) generatePrepared(
 		sameAccountQuotaErr := retry.sameAccountQuotaErr
 		retry.sameAccountID = ""
 		retry.sameAccountQuotaErr = nil
+		if softPinned && (len(retry.attempted) > 0 || recoveringAccount || sameAccountID != "") {
+			selectionAccountID = ""
+		}
 		selectionResourceID, copyResourceID := resourceID, ""
 		if copyFiles {
 			selectionResourceID, copyResourceID = "", resourceID
@@ -3080,7 +3089,7 @@ func (service *trackedService) generatePrepared(
 		var allowedAccountIDs []string
 		if sameAccountID != "" {
 			allowedAccountIDs = []string{sameAccountID}
-		} else if recoveringAccount && requestedAccountID == "" {
+		} else if recoveringAccount && (requestedAccountID == "" || softPinned) {
 			// 内部 Worker 恢复用 AllowedAccountIDs 固定账户，避免写入 AccountID 跳过 MODEL_ACCOUNTS 限定
 			allowedAccountIDs = []string{recoveryID}
 		} else if (unbound || fileBound) && len(retry.attempted) > 0 {
@@ -3121,7 +3130,7 @@ func (service *trackedService) generatePrepared(
 		}
 		selection.QuotaHits = quotaHits
 		if len(retry.attempted) > 0 {
-			service.requests.markQueued(request.ID, request.AccountID)
+			service.requests.markQueued(request.ID, selectionAccountID)
 		}
 		if !retry.lastSwitchFailureAt.IsZero() {
 			hasCandidate := (!unbound && !fileBound) || len(selection.AllowedAccountIDs) > 0
@@ -3170,6 +3179,11 @@ func (service *trackedService) generatePrepared(
 			fallbackReason = "账户 Build 通道冷却或不支持此模型"
 		}
 		if acquireErr != nil {
+			if softPinned && selectionAccountID != "" && requestCtx.Err() == nil && attempt+1 < retry.maxAttempts &&
+				!errors.Is(acquireErr, aistudio.ErrModelMethodNotSupported) && !errors.Is(acquireErr, aistudio.ErrInvalidArgument) {
+				retry.attempted[selectionAccountID] = struct{}{}
+				continue
+			}
 			if sameAccountID != "" && unbound && requestCtx.Err() == nil {
 				retry.attempted[sameAccountID] = struct{}{}
 				if !service.countSwitchFailure(&retry.failures, &retry.quotaFailures, &retry.highDemandFailures, sameAccountQuotaErr) {
@@ -3234,7 +3248,7 @@ func (service *trackedService) generatePrepared(
 		var plan *hedgePlan
 		if pm.hedgeable && !primary.interaction.IsAgent() && !primary.replyTool && !hedged {
 			if delay, ok := service.hedgeDelay(attemptModel, string(lease.Channel())); ok {
-				fixed := resourceID != "" || requestedAccountID != ""
+				fixed := resourceID != "" || (requestedAccountID != "" && !softPinned)
 				plan = &hedgePlan{delay: delay, selections: service.hedgeSelections(selection, lease.Account().ID, fixed, retry.attempted)}
 				plan.start = func(hedgeLease *aistudio.AccountLease, hedgeSelection aistudio.AccountSelection) *generateAttempt {
 					hedged = true
@@ -3435,7 +3449,8 @@ func (service *trackedService) startAttempt(
 	highDemandFailures int,
 	firstEventTimeout time.Duration,
 ) *generateAttempt {
-	unbound := strings.TrimSpace(request.AccountID) == "" && resourceID == ""
+	reqAccountID := strings.TrimSpace(request.AccountID)
+	unbound := (reqAccountID == "" || strings.EqualFold(reqAccountID, PinnedAccountIDFromContext(requestCtx))) && resourceID == ""
 	request.AccountID = lease.Account().ID
 	interaction := lease.InteractionRoute(modelID)
 	replyTool := lease.ReplyToolActive(request, modelID)

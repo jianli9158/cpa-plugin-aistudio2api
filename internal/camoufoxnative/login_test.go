@@ -448,3 +448,81 @@ func TestBrowserProxyRelaysUnauthenticatedHTTPSProxy(t *testing.T) {
 		t.Fatalf("expected plain socks5h proxy passthrough, got relay=%v url=%q err=%v", socksRelay != nil, socksURL, err)
 	}
 }
+
+func TestLoginStartURLAndInstallCookiesSkipsExpiredAndBadCookies(t *testing.T) {
+	if got := loginStartURL("user@gmail.com", 0, true, true); got != "https://aistudio.google.com/prompts/new_chat" {
+		t.Fatalf("unexpected startURL with cookies: %q", got)
+	}
+	if got := loginStartURL("user@gmail.com", 2, true, true); got != "https://aistudio.google.com/u/2/prompts/new_chat" {
+		t.Fatalf("unexpected startURL with authUser=2: %q", got)
+	}
+	if got := loginStartURL("user@gmail.com", 0, true, false); !strings.Contains(got, "accounts.google.com/ServiceLogin") || !strings.Contains(got, "Email=user%40gmail.com") {
+		t.Fatalf("expected ServiceLogin with Email hint when reusing session without cookies, got %q", got)
+	}
+	if got := loginStartURL("user@gmail.com", 0, false, false); got != "https://aistudio.google.com/prompts/new_chat" {
+		t.Fatalf("fresh login must navigate straight to new_chat, got %q", got)
+	}
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var attempted []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var req struct {
+				ID     int            `json:"id"`
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			if err := conn.ReadJSON(&req); err != nil {
+				return
+			}
+			switch req.Method {
+			case "session.new", "session.subscribe", "session.end", "browsingContext.navigate":
+				_ = conn.WriteJSON(map[string]any{"type": "success", "id": req.ID, "result": map[string]any{}})
+			case "browsingContext.getTree":
+				_ = conn.WriteJSON(map[string]any{"type": "success", "id": req.ID, "result": map[string]any{
+					"contexts": []map[string]any{{"context": "ctx-relogin", "url": "about:blank"}},
+				}})
+			case "storage.setCookie":
+				cookie, _ := req.Params["cookie"].(map[string]any)
+				name, _ := cookie["name"].(string)
+				attempted = append(attempted, name)
+				if name == "BAD_COOKIE" {
+					_ = conn.WriteJSON(map[string]any{"type": "error", "id": req.ID, "error": "invalid argument", "message": "bad cookie"})
+					continue
+				}
+				_ = conn.WriteJSON(map[string]any{"type": "success", "id": req.ID, "result": map[string]any{}})
+			default:
+				_ = conn.WriteJSON(map[string]any{"type": "success", "id": req.ID, "result": map[string]any{}})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/session"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	initial := storageState{
+		Cookies: []storageCookie{
+			{Name: "EXPIRED", Value: "old", Domain: ".google.com", Path: "/", Expires: 1000},
+			{Name: "BAD_COOKIE", Value: "bad", Domain: ".google.com", Path: "/", Expires: -1},
+			{Name: "ACCOUNT_CHOOSER", Value: "ok", Domain: "accounts.google.com", Path: "/", Expires: -1, Secure: true},
+		},
+	}
+	session, err := attachLoginSessionWithState(ctx, wsURL, nil, initial, NewChatURLForAuthUser(0))
+	if err != nil {
+		t.Fatalf("attachLoginSessionWithState must tolerate expired and single rejected cookie: %v", err)
+	}
+	_ = session.Close()
+	if strings.Contains(strings.Join(attempted, ","), "EXPIRED") {
+		t.Fatalf("expired cookie should have been skipped, attempted=%v", attempted)
+	}
+	if !strings.Contains(strings.Join(attempted, ","), "ACCOUNT_CHOOSER") {
+		t.Fatalf("valid cookie after rejected cookie must still be installed, attempted=%v", attempted)
+	}
+}

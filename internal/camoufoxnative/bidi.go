@@ -262,14 +262,25 @@ func (client *bidiClient) evaluateString(ctx context.Context, contextID, express
 	return value, nil
 }
 
-// installCookies 按 storage state 顺序与分区将已有账户的 Cookie 恢复进隔离 Camoufox（用于账户验证页复用同一会话）
+// installCookies 按 storage state 顺序与分区将已有账户的 Cookie 恢复进隔离 Camoufox（用于隔离重登与账户验证页复用同一会话）
 func (client *bidiClient) installCookies(ctx context.Context, cookies []storageCookie) error {
+	nowSec := float64(time.Now().Unix())
 	for _, item := range cookies {
+		if item.Name == "" || item.Domain == "" {
+			continue
+		}
+		if item.Expires > 0 && item.Expires <= nowSec {
+			continue
+		}
+		path := item.Path
+		if path == "" {
+			path = "/"
+		}
 		cookie := map[string]any{
 			"name":     item.Name,
 			"value":    map[string]any{"type": "string", "value": item.Value},
 			"domain":   item.Domain,
-			"path":     item.Path,
+			"path":     path,
 			"httpOnly": item.HTTPOnly,
 			"secure":   item.Secure,
 		}
@@ -302,11 +313,11 @@ func (client *bidiClient) installCookies(ctx context.Context, cookies []storageC
 			}
 		}
 		if _, err := client.command(ctx, "storage.setCookie", params); err != nil {
-			if item.PartitionKey != "" {
-				slog.Warn("跳过无法恢复的分区 Cookie", "name", item.Name, "domain", item.Domain, "partition_key", item.PartitionKey, "error", err)
-				continue
+			if ctx.Err() != nil || loginBrowserExit(err) != nil {
+				return fmt.Errorf("写入 Cookie %s: %w", item.Name, err)
 			}
-			return fmt.Errorf("写入 Cookie %s: %w", item.Name, err)
+			slog.Warn("跳过无法恢复的 Cookie", "name", item.Name, "domain", item.Domain, "partition_key", item.PartitionKey, "error", err)
+			continue
 		}
 	}
 	return nil

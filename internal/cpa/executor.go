@@ -116,9 +116,11 @@ func (p *Plugin) ShouldPinExecutorAccount(
 	}
 	cleanModel := StripModelPrefix(targetModel, p.Config().ModelPrefix)
 	cleanModel = strings.TrimPrefix(cleanModel, "models/")
+	cleanModel = strings.TrimPrefix(p.normalizeHyphenThinkingModel(cleanModel), "models/")
 	if baseModel, _, suffixErr := aistudio.ApplyModelSuffix(cleanModel, aistudio.GenerationConfig{}); suffixErr == nil && baseModel != "" {
 		cleanModel = baseModel
 	}
+	cleanModel = strings.TrimSuffix(cleanModel, "-search")
 	cleanModel = rt.Pool().CanonicalModelID(cleanModel)
 	if cleanModel == "" {
 		return !rt.Pool().AccountCoolingDown(acc.ID, "")
@@ -198,6 +200,7 @@ func (p *Plugin) buildInternalHTTPRequest(
 	modelPrefix := p.Config().ModelPrefix
 	cleanModel := StripModelPrefix(req.Model, modelPrefix)
 	cleanModel = strings.TrimPrefix(cleanModel, "models/")
+	cleanModel = strings.TrimPrefix(p.normalizeHyphenThinkingModel(cleanModel), "models/")
 
 	body := req.Payload
 	format := strings.ToLower(strings.TrimSpace(req.Format))
@@ -219,6 +222,7 @@ func (p *Plugin) buildInternalHTTPRequest(
 				fields := gjson.GetManyBytes(body, "model", "questions", "instances", "requests", "content")
 				if m := strings.TrimSpace(fields[0].String()); m != "" {
 					cleanModel = strings.TrimPrefix(StripModelPrefix(m, modelPrefix), "models/")
+					cleanModel = strings.TrimPrefix(p.normalizeHyphenThinkingModel(cleanModel), "models/")
 				}
 				hasQuestions, hasInstances, hasRequests, hasContent = fields[1].Exists(), fields[2].Exists(), fields[3].Exists(), fields[4].Exists()
 			} else {
@@ -262,6 +266,7 @@ func (p *Plugin) buildInternalHTTPRequest(
 		if cleanModel == "" && len(body) > 0 {
 			if m := strings.TrimSpace(gjson.GetBytes(body, "model").String()); m != "" {
 				cleanModel = strings.TrimPrefix(StripModelPrefix(m, modelPrefix), "models/")
+				cleanModel = strings.TrimPrefix(p.normalizeHyphenThinkingModel(cleanModel), "models/")
 			}
 		}
 		targetPath = "/v1/messages"
@@ -271,6 +276,7 @@ func (p *Plugin) buildInternalHTTPRequest(
 		if cleanModel == "" && len(body) > 0 {
 			if m := strings.TrimSpace(gjson.GetBytes(body, "model").String()); m != "" {
 				cleanModel = strings.TrimPrefix(StripModelPrefix(m, modelPrefix), "models/")
+				cleanModel = strings.TrimPrefix(p.normalizeHyphenThinkingModel(cleanModel), "models/")
 			}
 		}
 		targetPath = "/v1/responses"
@@ -283,6 +289,7 @@ func (p *Plugin) buildInternalHTTPRequest(
 				fields := gjson.GetManyBytes(body, "model", "questions", "messages", "input", "prompt", "voice")
 				if m := strings.TrimSpace(fields[0].String()); m != "" {
 					cleanModel = strings.TrimPrefix(StripModelPrefix(m, modelPrefix), "models/")
+					cleanModel = strings.TrimPrefix(p.normalizeHyphenThinkingModel(cleanModel), "models/")
 				}
 				hasQuestions, hasMessages, hasInput, hasPrompt, hasVoice = fields[1].Exists(), fields[2].Exists(), fields[3].Exists(), fields[4].Exists(), fields[5].Exists()
 			} else {
@@ -549,6 +556,7 @@ func (p *Plugin) handleExecutorCountTokens(raw []byte) (any, error) {
 
 	cleanModel := StripModelPrefix(req.Model, p.Config().ModelPrefix)
 	cleanModel = strings.TrimPrefix(cleanModel, "models/")
+	cleanModel = strings.TrimPrefix(p.normalizeHyphenThinkingModel(cleanModel), "models/")
 	if cleanModel == "" {
 		cleanModel = "gemini-2.5-flash"
 	}
@@ -718,6 +726,14 @@ func extractHTTPError(statusCode int, headers http.Header, body []byte) *plugina
 	}
 	if msg == "" {
 		msg = http.StatusText(statusCode)
+	}
+	// Catalog model exists but does not support the invoked method (e.g. Chat calling
+	// createDecision-only gemini-decision-1): return non-retryable 400 so CPA host does
+	// not treat it as an account-level model-unavailable 404 and cool down all accounts.
+	lowerMsg := strings.ToLower(msg)
+	if statusCode == http.StatusNotFound && ((strings.Contains(msg, "不支持") && strings.Contains(msg, "方法")) || strings.Contains(lowerMsg, "does not support") || strings.Contains(lowerMsg, "is not supported for")) {
+		statusCode = http.StatusBadRequest
+		code = "invalid_request"
 	}
 	err := pluginabi.NewError(code, msg, statusCode)
 	err.Retryable = statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError

@@ -91,9 +91,12 @@ func (p *Plugin) handleSchedulerPick(raw []byte) (any, error) {
 	if stripped, _ := aistudio.CutOneMillionContext(cleanModel); stripped != "" {
 		cleanModel = stripped
 	}
+	cleanModel = strings.TrimPrefix(p.normalizeHyphenThinkingModel(cleanModel), "models/")
+	if baseModel, _, suffixErr := aistudio.ApplyModelSuffix(cleanModel, aistudio.GenerationConfig{}); suffixErr == nil && baseModel != "" {
+		cleanModel = baseModel
+	}
 	cleanModel = strings.TrimSuffix(cleanModel, "-search")
-	baseModel, _, suffixErr := aistudio.ApplyModelSuffix(cleanModel, aistudio.GenerationConfig{})
-	if suffixErr == nil && baseModel != "" {
+	if baseModel, _, suffixErr := aistudio.ApplyModelSuffix(cleanModel, aistudio.GenerationConfig{}); suffixErr == nil && baseModel != "" {
 		cleanModel = baseModel
 	}
 	cleanModel = rt.Pool().CanonicalModelID(cleanModel)

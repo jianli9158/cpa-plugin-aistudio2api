@@ -27,9 +27,8 @@ import (
 )
 
 const (
-	chromeIncognitoStartURL = "https://aistudio.google.com/prompts/new_chat"
-	aiStudioBasePrefix      = "https://aistudio.google.com/"
-	aiStudioOriginURL       = "https://aistudio.google.com"
+	aiStudioBasePrefix = "https://aistudio.google.com/"
+	aiStudioOriginURL  = "https://aistudio.google.com"
 )
 
 var wizEmailPattern = regexp.MustCompile(`"oPEP7c":("(?:[^"\\]|\\.)*")`)
@@ -106,7 +105,7 @@ const pageInspectExpression = `(() => {
   });
 })()`
 
-// NativeLoginDriver 通过启动本机 Chrome/Edge/Brave 的独立无痕窗口（--incognito + 临时 --user-data-dir）完成 AI Studio 登录并自动拉取凭证
+// NativeLoginDriver 通过启动本机 Chrome/Edge/Brave 的独立隔离窗口（临时 --user-data-dir）完成 AI Studio 登录并自动拉取凭证
 type NativeLoginDriver struct {
 	chromePath string
 	timeout    time.Duration
@@ -230,7 +229,7 @@ func FindLocalChromeBinary() (string, error) {
 	return "", errors.New("未找到本机 Chrome / Edge / Brave 浏览器，请安装 Chrome 或设置环境变量 AISTUDIO2API_CHROME_PATH")
 }
 
-// Login 启动本机 Chrome 无痕窗口引导用户登录 Google AI Studio，并在登录完成后自动拉取 Cookie 与 StorageState
+// Login 启动本机 Chrome 隔离窗口引导用户登录 Google AI Studio，并在登录完成后自动拉取 Cookie 与 StorageState
 func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLoginRequest) (IsolatedLoginResult, error) {
 	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		return IsolatedLoginResult{}, errors.New("当前服务器无图形桌面环境（缺少 DISPLAY / WAYLAND_DISPLAY），无法弹出本机 Chrome 窗口，请粘贴 Cookie 导入")
@@ -257,9 +256,9 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 	loginCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	userDataDir, err := os.MkdirTemp("", "aistudio2api-chrome-incognito-*")
+	userDataDir, err := os.MkdirTemp("", "aistudio2api-chrome-isolated-*")
 	if err != nil {
-		return IsolatedLoginResult{}, fmt.Errorf("创建临时 Chrome 无痕目录: %w", err)
+		return IsolatedLoginResult{}, fmt.Errorf("创建临时 Chrome 隔离目录: %w", err)
 	}
 	defer func() {
 		for range 6 {
@@ -291,11 +290,23 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 	if locale := strings.TrimSpace(request.Locale); locale != "" {
 		args = append(args, "--lang="+locale)
 	}
-	args = append(args, chromeIncognitoStartURL)
+	startURL := camoufoxnative.NewChatURLForAuthUser(request.AuthUser)
+	reuseCookies := request.ReuseSession && (len(request.StorageState.Cookies) > 0 || len(request.StorageState.Origins) > 0)
+	if !reuseCookies && request.ReuseSession && strings.Contains(strings.TrimSpace(request.Email), "@") {
+		encodedTarget := url.QueryEscape(startURL)
+		startURL = "https://accounts.google.com/ServiceLogin?continue=" + encodedTarget +
+			"&followup=" + encodedTarget +
+			"&ltmpl=aistudio&Email=" + url.QueryEscape(strings.TrimSpace(request.Email))
+	}
+	if reuseCookies {
+		args = append(args, "about:blank")
+	} else {
+		args = append(args, startURL)
+	}
 
 	cmd := exec.Command(chromeBin, args...)
 	if err := cmd.Start(); err != nil {
-		return IsolatedLoginResult{}, fmt.Errorf("启动本机 Chrome 无痕窗口失败: %w", err)
+		return IsolatedLoginResult{}, fmt.Errorf("启动本机 Chrome 隔离窗口失败: %w", err)
 	}
 
 	var exited atomic.Bool
@@ -357,14 +368,46 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 	}
 	debugPort.Store(int64(port))
 
-	// 阶段 1：轮询 /json/list，等待用户登录 Google 并进入 AI Studio 且输入框就绪（新号需完成条款弹窗）
+	// 阶段 1：如启用会话复用则先注入已有 Cookie / localStorage 再导航；随后轮询等待进入 AI Studio 且输入框就绪
 	var activePageWS string
 	var verifiedEmail string
+	var verifiedPageURL string
 	var capturedState StorageState
 	var promptReadySince time.Time
 	var driveError string
 
 	httpClient := &http.Client{Timeout: 3 * time.Second}
+	if reuseCookies {
+		var initPageWS string
+		for initPageWS == "" {
+			if err := loginCtx.Err(); err != nil {
+				return IsolatedLoginResult{}, fmt.Errorf("等待 Chrome 窗口就绪超时或已取消: %w", err)
+			}
+			if targets, listErr := listCDPTargets(loginCtx, httpClient, port); listErr == nil {
+				for i := range targets {
+					if targets[i].Type == "page" && targets[i].WebSocketDebuggerURL != "" {
+						initPageWS = targets[i].WebSocketDebuggerURL
+						break
+					}
+				}
+			}
+			if initPageWS != "" {
+				break
+			}
+			if !detached && exited.Load() {
+				return IsolatedLoginResult{}, errors.New("Chrome 登录窗口已关闭，登录已取消")
+			}
+			select {
+			case <-loginCtx.Done():
+				return IsolatedLoginResult{}, loginCtx.Err()
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+		_ = sessions.installVerifyState(loginCtx, initPageWS, request.StorageState)
+		if err := sessions.navigate(loginCtx, initPageWS, startURL); err != nil {
+			return IsolatedLoginResult{}, fmt.Errorf("导航 AI Studio 登录页失败: %w", err)
+		}
+	}
 	consecutiveCDPErrors := 0
 	for {
 		if err := loginCtx.Err(); err != nil {
@@ -439,13 +482,17 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 						}
 					}
 					verifiedEmail = email
+					verifiedPageURL = info.Href
 					if info.AccessTokenStatus == http.StatusUnauthorized {
 						// 阶段 3：与原版一致，新账号未授权 Google Drive 时自动跳转 /library 点击 Allow Drive access 并完成 OAuth 授权弹窗
 						if authErr := authorizeDriveOverCDP(loginCtx, sessions, httpClient, port, activePageWS, verifiedEmail, &exited, detached); authErr != nil {
 							driveError = authErr.Error()
 						}
-						if refreshedState, _, refreshErr := sessions.inspectAIStudioPage(loginCtx, activePageWS); refreshErr == nil && len(refreshedState.Cookies) > 0 {
+						if refreshedState, refreshedInfo, refreshErr := sessions.inspectAIStudioPage(loginCtx, activePageWS); refreshErr == nil && len(refreshedState.Cookies) > 0 {
 							state = refreshedState
+							if refreshedInfo.Href != "" {
+								verifiedPageURL = refreshedInfo.Href
+							}
 						}
 					}
 					capturedState = state
@@ -477,6 +524,7 @@ func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLogi
 	return IsolatedLoginResult{
 		StorageState: capturedState,
 		Email:        verifiedEmail,
+		PageURL:      verifiedPageURL,
 		VerifiedAt:   time.Now().UTC(),
 		DriveError:   driveError,
 		CloseError:   closeErrText,
@@ -541,9 +589,9 @@ func waitForDevToolsActivePortWithGrace(
 					exitDetail = exitErrFn()
 				}
 				if exitDetail != nil {
-					return 0, false, fmt.Errorf("Chrome 无痕窗口启动后立即退出（%v）（请确认本机 Chrome 可正常打开）", exitDetail)
+					return 0, false, fmt.Errorf("Chrome 隔离窗口启动后立即退出（%v）（请确认本机 Chrome 可正常打开）", exitDetail)
 				}
-				return 0, false, errors.New("Chrome 无痕窗口启动后立即退出（请确认本机 Chrome 可正常打开）")
+				return 0, false, errors.New("Chrome 隔离窗口启动后立即退出（请确认本机 Chrome 可正常打开）")
 			}
 		}
 		pollDelay := 120 * time.Millisecond
@@ -1223,8 +1271,12 @@ func (p *cdpSessionPool) installVerifyState(ctx context.Context, pageWS string, 
 	}
 
 	cookies := make([]map[string]any, 0, len(state.Cookies))
+	nowSec := float64(time.Now().Unix())
 	for _, item := range state.Cookies {
 		if item.Name == "" || item.Domain == "" {
+			continue
+		}
+		if item.Expires > 0 && item.Expires <= nowSec {
 			continue
 		}
 		path := item.Path

@@ -890,6 +890,11 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 	if err != nil {
 		return api.AdminAccount{}, accountOperationError(err)
 	}
+	state, loadErr := aistudio.LoadStorageState(account.StoragePath)
+	if loadErr != nil {
+		state = account.StorageState
+	}
+	reuseState := prepareReloginStorageState(state, account.State == aistudio.AccountAuthRequired)
 	directory, err := os.MkdirTemp("", "aistudio2api-account-login-*")
 	if err != nil {
 		return api.AdminAccount{}, fmt.Errorf("创建隔离登录目录: %w", err)
@@ -905,9 +910,13 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 			admin.requests.logStage(label, "ERROR", api.LogStage{Name: "账户登录", State: "failed"}, "账户登录失败", "duration", time.Since(startedAt), "error", err)
 		}
 	}()
-	admin.requests.logStage(label, "INFO", api.LogStage{Name: "账户登录", Step: 1, Steps: 2}, "等待隔离登录")
+	admin.requests.logStage(label, "INFO", api.LogStage{Name: "账户登录", Step: 1, Steps: 2}, "等待隔离重登")
 	api.ReportTaskStep(ctx, api.TaskStepLogin)
 	request := admin.loginRequest(account, directory)
+	request.Email = account.ID
+	request.AuthUser = account.Config.AuthUser
+	request.StorageState = reuseState
+	request.ReuseSession = true
 	request.View = view
 	result, err := admin.login.Login(ctx, request)
 	if err != nil {
@@ -927,8 +936,12 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 	if _, err := aistudio.NewSigner().Authorization(result.StorageState); err != nil {
 		return api.AdminAccount{}, fmt.Errorf("认证状态无法用于 AI Studio: %w", err)
 	}
+	authUser := 0
+	if account.Config.AuthUser > 0 && strings.Contains(result.PageURL, fmt.Sprintf("/u/%d/", account.Config.AuthUser)) {
+		authUser = account.Config.AuthUser
+	}
 	target, done := admin.accountCommit()
-	account, err = target.saveLogin(ctx, accountID, result.StorageState, directory)
+	account, err = target.saveLoginWithAuthUser(ctx, accountID, authUser, result.StorageState, directory)
 	done()
 	if err != nil {
 		return api.AdminAccount{}, err
@@ -939,6 +952,40 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string, v
 	}
 	admin.requests.logStage(label, "INFO", api.LogStage{Name: "账户登录", State: "completed"}, "账户登录完成", "duration", time.Since(startedAt))
 	return saved, nil
+}
+
+// prepareReloginStorageState 构造隔离重登时要复用的已有登录态：
+// - 账户未失效时保留全部 Cookie 与 localStorage，使隔离窗口直接复用已有登录信息；
+// - 账户已处于 auth_required（会话失效）时保留 accounts.google.com 登录态与设备信任 Cookie（ACCOUNT_CHOOSER / LSID / SMSV / __Host-GAPS 等），
+//   仅清除已失效的 .google.com 会话 Cookie，促使 Google 经已有 LSID 自动重签或直接展示已记住的账号快速重登。
+func prepareReloginStorageState(state aistudio.StorageState, clearExpiredGoogleSession bool) aistudio.StorageState {
+	if !clearExpiredGoogleSession || len(state.Cookies) == 0 {
+		return state
+	}
+	out := state
+	filtered := make([]aistudio.StateCookie, 0, len(state.Cookies))
+	for _, c := range state.Cookies {
+		if strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(c.Domain), "."), "google.com") && isReloginDroppableSessionCookie(c.Name) {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	out.Cookies = filtered
+	return out
+}
+
+func isReloginDroppableSessionCookie(name string) bool {
+	switch name {
+	case "SID", "HSID", "SSID", "APISID", "SAPISID",
+		"__Secure-1PSID", "__Secure-3PSID",
+		"__Secure-1PAPISID", "__Secure-3PAPISID",
+		"SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC",
+		"__Secure-1PSIDTS", "__Secure-3PSIDTS",
+		"__Secure-1PSIDRTS", "__Secure-3PSIDRTS":
+		return true
+	default:
+		return false
+	}
 }
 
 // VerifyAccount 复用账户已持久化的 camoufox-fingerprint.json、代理、Locale/Timezone 与 Cookie 打开官网验证页（verify-account），
@@ -1132,7 +1179,11 @@ func signingCookiesChanged(previous, next []aistudio.StateCookie) bool {
 
 // saveLogin 以浏览器登录得到的认证状态与指纹目录替换账户的登录状态，重建该账户的 Worker 并返回账户
 func (admin *runtimeAdmin) saveLogin(ctx context.Context, accountID string, state aistudio.StorageState, fingerprintDirectory string) (*aistudio.Account, error) {
-	return admin.replaceLogin(ctx, accountID, 0, "", state, fingerprintDirectory, func(account *aistudio.Account) error {
+	return admin.saveLoginWithAuthUser(ctx, accountID, 0, state, fingerprintDirectory)
+}
+
+func (admin *runtimeAdmin) saveLoginWithAuthUser(ctx context.Context, accountID string, authUser int, state aistudio.StorageState, fingerprintDirectory string) (*aistudio.Account, error) {
+	return admin.replaceLogin(ctx, accountID, authUser, "", state, fingerprintDirectory, func(account *aistudio.Account) error {
 		return errors.Join(
 			admin.pool.MarkReady(account.ID),
 			admin.pool.ResetModelAccess(account.ID),

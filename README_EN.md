@@ -27,7 +27,7 @@
 - **In-Process SpiderMonkey BotGuard WAA Engine**: Statically links the Firefox 159 SpiderMonkey C++ engine directly into the plugin shared library (`.dylib` / `.so` / `.dll`), executing Google BotGuard WAA bytecode and generating fresh proofs in milliseconds inside the CLIProxyAPI process—no external browser required for inference.
 - **Local Camoufox Fingerprint-Isolated Login (Zero-Download + Automatic Chrome Fallback)**: Auto-detects locally installed Camoufox (standalone AIStudio2API desktop runtime, OS app folders, Python/Playwright caches, `PATH`, or explicit `camoufox_path`) to isolate per-account fingerprints (`camoufox-fingerprint.json`, shared with the in-process SpiderMonkey runtime), falling back automatically to an isolated local Chrome window when Camoufox is absent or fails to launch—strictly zero external downloads.
 - **Full Playground + Build Channel Support**:
-  - **Playground Channel** (`MakerSuiteService/GenerateContent`): Supports `gemini-3.8-flash`, `gemini-4-argon`, `gemini-2.5-pro`, `gemini-2.5-flash`, Imagen, Veo, TTS, Decision, and thinking-level suffixes (`-minimal` / `-low` / `-medium` / `-high` / `-xhigh` / `-max`).
+  - **Playground Channel** (`MakerSuiteService/GenerateContent`): Supports `gemini-3.8-flash`, `gemini-4-argon`, `gemini-2.5-pro`, `gemini-2.5-flash`, Imagen, Veo, TTS, Decision, and thinking-level suffixes (both CPA parenthesized syntax `(minimal)` / `(low)` / `(medium)` / `(high)` / `(xhigh)` / `(max)` / `(<budget>)` and hyphen shorthand `-minimal` / `-low` / `-medium` / `-high` / `-xhigh` / `-max`; models whose upstream catalog does not advertise `minimal`, such as `gemini-3.8-flash`, automatically clamp to their lowest supported level `low`).
   - **Build Proxy Channel**: Supports the Build proxy channel and optional hidden-model discovery; high-risk `-build` code-assistant models are disabled by default unless `enable_assistant_models: true` is set.
 - **Native 4-Protocol Input/Output**: Accepts and streams `chat-completions` (OpenAI Chat), `responses` (OpenAI Responses), `anthropic` (Claude Messages), and `gemini` (Google Gemini Native) formats.
 - **Complete CLIProxyAPI Plugin Capabilities (All 9 Interfaces)**:
@@ -66,12 +66,12 @@ Open the CLIProxyAPI Management Center (or EasyCLIProxyAPI desktop app), navigat
 
 ### Option 2: Download Prebuilt Binary from GitHub Releases
 1. Download the archive for your platform from [Releases](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases):
-   - macOS Apple Silicon: `aistudio2api_1.4.1_darwin_arm64.zip`
-   - macOS Intel: `aistudio2api_1.4.1_darwin_amd64.zip`
-   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.4.1_linux_amd64.zip`
-   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.4.1_linux_arm64.zip`
-   - Windows x86_64: `aistudio2api_1.4.1_windows_amd64.zip`
-   - Windows ARM64: `aistudio2api_1.4.1_windows_arm64.zip`
+   - macOS Apple Silicon: `aistudio2api_1.4.2_darwin_arm64.zip`
+   - macOS Intel: `aistudio2api_1.4.2_darwin_amd64.zip`
+   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.4.2_linux_amd64.zip`
+   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.4.2_linux_arm64.zip`
+   - Windows x86_64: `aistudio2api_1.4.2_windows_amd64.zip`
+   - Windows ARM64: `aistudio2api_1.4.2_windows_arm64.zip`
 2. Extract the dynamic library (`aistudio2api.dylib` / `aistudio2api.so` / `aistudio2api.dll`) into CLIProxyAPI's plugin directory:
    ```text
    plugins/<goos>/<goarch>/aistudio2api.{dylib,so,dll}
@@ -228,7 +228,7 @@ When CLIProxyAPI starts, the plugin **automatically starts and pre-warms** in th
 Open the embedded plugin console (`http://127.0.0.1:8317/v0/resource/plugins/aistudio2api/accounts`, or click **Plugins -> AI Studio (WAA)** in the sidebar):
 - The top badge displays the active login isolation engine in real time (e.g. `Login isolation: Camoufox 159.0-beta.44-stealth.2` or `Login fallback: Chrome`);
 - Click the isolated login button (or run `cli-proxy-api --aistudio2api-login`) to sign in via an isolated browser window;
-- Click **Incognito Relogin** on any existing account row to refresh expired credentials while reusing its persisted `camoufox-fingerprint.json`, proxy, and locale/timezone;
+- Click **Isolated Relogin** on any existing account row to refresh credentials while reusing its persisted `camoufox-fingerprint.json`, proxy, locale/timezone, and existing login session (Cookie / localStorage);
 - When an account hits Google's `verify-account` challenge, click **Verify (Same Fingerprint)** (`/v0/management/aistudio2api/accounts/verify`) to launch the isolated browser with that account's exact persisted fingerprint, proxy, and pre-injected Cookie/localStorage straight on the verification page, automatically syncing rotated cookies and restoring readiness once verified.
 
 ### Method 3: Cookie / StorageState Import (For Headless / Remote Servers)

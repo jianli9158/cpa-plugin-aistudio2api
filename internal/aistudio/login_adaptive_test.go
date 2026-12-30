@@ -195,6 +195,48 @@ func TestAdaptiveLoginDriverHTTPFallbackEmailResolution(t *testing.T) {
 	}
 }
 
+func TestAdaptiveLoginDriverReloginForwardsSavedSessionToCamoufox(t *testing.T) {
+	driver, err := NewAdaptiveLoginDriver(AdaptiveLoginOptions{Mode: LoginBrowserAuto})
+	if err != nil {
+		t.Fatal(err)
+	}
+	driver.detectCamoufox = func(camoufoxnative.DetectOptions) (camoufoxnative.LocalInstallation, bool, error) {
+		return camoufoxnative.LocalInstallation{
+			BuildInfo: camoufoxnative.BuildInfo{Path: "/opt/camoufox/camoufox", Version: camoufoxnative.BuiltinRelease, FirefoxMajor: 159},
+			Source:    "camoufox_cache",
+		}, true, nil
+	}
+	var gotOpts camoufoxnative.LoginOptions
+	driver.camoufoxLogin = func(_ context.Context, opts camoufoxnative.LoginOptions) (camoufoxnative.LoginResult, error) {
+		gotOpts = opts
+		return camoufoxnative.LoginResult{
+			StorageStateJSON: sampleStorageJSON(t),
+			Email:            "reuse@gmail.com",
+			PageURL:          "https://aistudio.google.com/u/1/prompts/new_chat",
+			VerifiedAt:       time.Now().UTC(),
+		}, nil
+	}
+
+	res, err := driver.Login(context.Background(), IsolatedLoginRequest{
+		Directory:    t.TempDir(),
+		Email:        "reuse@gmail.com",
+		AuthUser:     1,
+		ReuseSession: true,
+		StorageState: StorageState{
+			Cookies: []StateCookie{{Name: "ACCOUNT_CHOOSER", Value: "saved", Domain: "accounts.google.com", Path: "/", Expires: -1, Secure: true}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Login(ReuseSession=true) failed: %v", err)
+	}
+	if !gotOpts.ReuseSession || gotOpts.Email != "reuse@gmail.com" || gotOpts.AuthUser != 1 || !strings.Contains(string(gotOpts.StorageStateJSON), "ACCOUNT_CHOOSER") {
+		t.Fatalf("expected relogin session options forwarded to Camoufox, got %+v", gotOpts)
+	}
+	if res.PageURL != "https://aistudio.google.com/u/1/prompts/new_chat" {
+		t.Fatalf("expected PageURL preserved in IsolatedLoginResult, got %q", res.PageURL)
+	}
+}
+
 type stubVerifyDriver struct {
 	called  int
 	pending bool

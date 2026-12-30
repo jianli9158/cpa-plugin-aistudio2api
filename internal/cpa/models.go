@@ -3,12 +3,13 @@ package cpa
 import (
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
-	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
+	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
 )
 
 type rpcAuthModelRequest struct {
@@ -213,6 +214,7 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 					clean = stripped
 				}
 			}
+			clean = p.normalizeHyphenThinkingModel(clean)
 			if p.isModelHidden(clean) {
 				return pluginapi.ModelRouteResponse{Handled: false}, nil
 			}
@@ -247,6 +249,23 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 		}, nil
 	}
 
+	cfg := p.Config()
+	routeUnprefixed := boolOrDefault(cfg.RouteUnprefixedModels, true)
+	targetModel := model
+	if stripped, had1M := aistudio.CutOneMillionContext(model); had1M && stripped != "" {
+		targetModel = stripped
+	}
+	normalizedHyphen := p.normalizeHyphenThinkingModel(targetModel)
+	if normalizedHyphen != targetModel && routeUnprefixed && p.hasReadyAccount() && p.isKnownModel(normalizedHyphen) && !p.isModelExcluded(model) && !p.isModelExcluded(normalizedHyphen) && !p.isModelHidden(model) && !p.isModelHidden(normalizedHyphen) {
+		return pluginapi.ModelRouteResponse{
+			Handled:     true,
+			TargetKind:  targetKind,
+			Target:      target,
+			TargetModel: normalizedHyphen,
+			Reason:      "routed hyphen thinking suffix AI Studio model to aistudio2api",
+		}, nil
+	}
+
 	// When CLIProxyAPI's GlobalModelRegistry has already resolved candidate providers
 	// for an unprefixed model (via ModelsForAuth after applying excluded_models and
 	// oauth.model-alias), let the host route natively across available providers
@@ -255,13 +274,7 @@ func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
 		return pluginapi.ModelRouteResponse{Handled: false}, nil
 	}
 
-	cfg := p.Config()
-	routeUnprefixed := boolOrDefault(cfg.RouteUnprefixedModels, true)
-	targetModel := model
-	if stripped, had1M := aistudio.CutOneMillionContext(model); had1M && stripped != "" {
-		targetModel = stripped
-	}
-	if routeUnprefixed && p.hasReadyAccount() && p.isKnownModel(model) && !p.isModelExcluded(model) && !p.isModelExcluded(targetModel) && !p.isModelHidden(model) && !p.isModelHidden(targetModel) {
+	if routeUnprefixed && p.hasReadyAccount() && p.isKnownModel(targetModel) && !p.isModelExcluded(model) && !p.isModelExcluded(targetModel) && !p.isModelHidden(model) && !p.isModelHidden(targetModel) {
 		return pluginapi.ModelRouteResponse{
 			Handled:     true,
 			TargetKind:  pluginapi.ModelRouteTargetSelf,
@@ -285,12 +298,135 @@ func (p *Plugin) hasReadyAccount() bool {
 	return len(rt.Pool().EnabledAccounts()) > 0
 }
 
+var hyphenThinkingSuffixes = []string{
+	"-extra_high",
+	"-minimal",
+	"-medium",
+	"-xhigh",
+	"-none",
+	"-high",
+	"-low",
+	"-max",
+}
+
+// splitHyphenThinkingSuffix splits a trailing hyphenated thinking level suffix
+// (e.g. "gemini-3.8-flash-minimal", "gemini-3.8-flash-minimal-search", or
+// "gemini-3.8-flash-search-minimal") into its base model, search flag, and level.
+func splitHyphenThinkingSuffix(model string) (base string, level string, hasSearch bool, ok bool) {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" || (strings.Contains(trimmed, "(") && strings.HasSuffix(trimmed, ")")) {
+		return "", "", false, false
+	}
+	if strings.HasSuffix(strings.ToLower(trimmed), "-search") {
+		hasSearch = true
+		trimmed = strings.TrimSpace(trimmed[:len(trimmed)-len("-search")])
+	}
+	lower := strings.ToLower(trimmed)
+	for _, sfx := range hyphenThinkingSuffixes {
+		if strings.HasSuffix(lower, sfx) && len(trimmed) > len(sfx) {
+			candidateBase := strings.TrimSpace(trimmed[:len(trimmed)-len(sfx)])
+			if candidateBase == "" || candidateBase == "models/" {
+				return "", "", false, false
+			}
+			if !hasSearch && strings.HasSuffix(strings.ToLower(candidateBase), "-search") {
+				hasSearch = true
+				candidateBase = strings.TrimSpace(candidateBase[:len(candidateBase)-len("-search")])
+			}
+			if candidateBase == "" || candidateBase == "models/" {
+				return "", "", false, false
+			}
+			return candidateBase, sfx[1:], hasSearch, true
+		}
+	}
+	return "", "", false, false
+}
+
+// normalizeHyphenThinkingModel rewrites hyphen thinking shorthand (e.g.
+// "gemini-3.8-flash-minimal") into canonical parenthesized form
+// ("gemini-3.8-flash(minimal)") only when the raw ID is not itself an exact
+// catalog/alias/group model and the stripped base is a known model.
+func (p *Plugin) normalizeHyphenThinkingModel(modelID string) string {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return trimmed
+	}
+	hadModelsPrefix := strings.HasPrefix(trimmed, "models/")
+	clean := strings.TrimPrefix(trimmed, "models/")
+	cleanNo1M, had1M := aistudio.CutOneMillionContext(clean)
+	if cleanNo1M == "" {
+		return trimmed
+	}
+	if p.isExactBaseModel(cleanNo1M) {
+		return trimmed
+	}
+	base, level, hasSearch, ok := splitHyphenThinkingSuffix(cleanNo1M)
+	if !ok {
+		return trimmed
+	}
+	if mapped := p.resolveConfiguredModelMapping(base); mapped != "" {
+		base = mapped
+	}
+	if !p.isExactBaseModel(base) {
+		return trimmed
+	}
+	out := base
+	if hasSearch {
+		out += "-search"
+	}
+	out += "(" + level + ")"
+	if had1M {
+		out += "[1m]"
+	}
+	if hadModelsPrefix {
+		out = "models/" + out
+	}
+	return out
+}
+
+func (p *Plugin) isExactBaseModel(modelID string) bool {
+	clean := strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
+	if clean == "" {
+		return false
+	}
+	if p.isConfiguredModelGroup(clean) {
+		return true
+	}
+	p.mu.RLock()
+	mappings := p.modelMappings
+	rt := p.runtime
+	p.mu.RUnlock()
+	for _, item := range mappings {
+		if strings.EqualFold(strings.TrimSpace(item.Alias), clean) && strings.TrimSpace(item.Model) != "" {
+			clean = strings.TrimPrefix(strings.TrimSpace(item.Model), "models/")
+			break
+		}
+	}
+	noSearch := strings.TrimSuffix(clean, "-search")
+	if rt != nil {
+		if canon := rt.Pool().CanonicalModelID(clean); canon != "" {
+			clean = strings.TrimPrefix(canon, "models/")
+		}
+		if canon := rt.Pool().CanonicalModelID(noSearch); canon != "" {
+			noSearch = strings.TrimPrefix(canon, "models/")
+		}
+	}
+	for _, m := range p.collectRawCatalogModels("") {
+		id := strings.TrimPrefix(strings.TrimSpace(m.ID), "models/")
+		if strings.EqualFold(id, clean) || strings.EqualFold(id, noSearch) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Plugin) isKnownModel(modelID string) bool {
 	clean := StripModelPrefix(modelID, p.Config().ModelPrefix)
 	clean = strings.TrimPrefix(clean, "models/")
 	if clean == "" {
 		return false
 	}
+	clean = p.normalizeHyphenThinkingModel(clean)
+	clean = strings.TrimPrefix(clean, "models/")
 	if p.isConfiguredModelGroup(clean) {
 		return true
 	}
@@ -369,8 +505,8 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 		// Register canonical unprefixed model ID (e.g., "gemini-3.8-flash")
 		addModel(info)
 
-		// Register -search alias for models supporting Google Search grounding
-		if searchAliases && m.Capabilities["search"] && !strings.HasSuffix(info.ID, "-search") && !m.Capabilities["assistant_route"] {
+		// Register -search alias only for primary Gemini chat models supporting Google Search grounding
+		if searchAliases && shouldRegisterSearchAlias(m) {
 			searchInfo := info
 			searchInfo.ID = info.ID + "-search"
 			searchInfo.DisplayName = info.DisplayName + " (Search)"
@@ -439,6 +575,80 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 	return out
 }
 
+// shouldRegisterSearchAlias reports whether a catalog model should receive an
+// automatic "-search" alias in CLIProxyAPI's model list. Restricting aliases to
+// primary Gemini chat models keeps /v1/models concise instead of duplicating
+// image, background agent, deep-research, robotics, Gemma, lite, rolling
+// -latest, and legacy preview models.
+func shouldRegisterSearchAlias(m aistudio.Model) bool {
+	if !(m.Capabilities["google_search"] || m.Capabilities["search"]) {
+		return false
+	}
+	id := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(m.ID), "models/"))
+	if id == "" || strings.HasSuffix(id, "-search") {
+		return false
+	}
+	if len(m.Methods) > 0 && !slices.Contains(m.Methods, "generateContent") {
+		return false
+	}
+	for _, excludedCap := range []string{
+		"assistant_route",
+		"image_route",
+		"image_generation",
+		"video_route",
+		"video_generation",
+		"speech_route",
+		"music_route",
+		"tts",
+		"live_route",
+		"transcription_output",
+		"interaction_agent",
+		"interaction_task",
+	} {
+		if m.Capabilities[excludedCap] {
+			return false
+		}
+	}
+	if m.Details != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.Details.Alias)), "points to ") {
+		return false
+	}
+	if !strings.HasPrefix(id, "gemini-") {
+		return false
+	}
+	if strings.HasSuffix(id, "-latest") ||
+		strings.HasPrefix(id, "gemini-1.") ||
+		strings.HasPrefix(id, "gemini-2.") ||
+		strings.HasPrefix(id, "gemini-3-flash") ||
+		strings.HasPrefix(id, "gemini-3-pro") {
+		return false
+	}
+	for _, token := range []string{
+		"-lite",
+		"-image",
+		"imagen",
+		"nano-banana",
+		"-tts",
+		"-live",
+		"-transcribe",
+		"-build",
+		"robotics",
+		"decision",
+		"omni",
+		"embedding",
+		"aqa",
+		"learnlm",
+		"computer-use",
+		"-exp",
+		"-001",
+		"-002",
+	} {
+		if strings.Contains(id, token) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *Plugin) assistantModelsEnabled() bool {
 	if rt, err := p.Runtime(); err == nil && rt != nil && rt.Pool() != nil {
 		return rt.Pool().AssistantEnabled()
@@ -475,6 +685,11 @@ func (p *Plugin) isModelHidden(modelID string) bool {
 		return false
 	}
 	clean := strings.TrimPrefix(strings.TrimSpace(StripModelPrefix(modelID, p.Config().ModelPrefix)), "models/")
+	clean, _ = aistudio.CutOneMillionContext(clean)
+	clean = strings.TrimPrefix(p.normalizeHyphenThinkingModel(clean), "models/")
+	if base, _, err := aistudio.ApplyModelSuffix(clean, aistudio.GenerationConfig{}); err == nil && base != "" {
+		clean = base
+	}
 	clean = strings.TrimSuffix(clean, "-search")
 	if base, _, err := aistudio.ApplyModelSuffix(clean, aistudio.GenerationConfig{}); err == nil && base != "" {
 		clean = base
@@ -548,9 +763,15 @@ func convertAIStudioModel(m aistudio.Model) pluginapi.ModelInfo {
 
 	var thinking *pluginapi.ThinkingSupport
 	if m.ThinkingBudget != nil || len(m.ThinkingLevels) > 0 {
+		levels := make([]string, 0, len(m.ThinkingLevels))
+		for _, lvl := range m.ThinkingLevels {
+			if norm := strings.ToLower(strings.TrimSpace(lvl)); norm != "" {
+				levels = append(levels, norm)
+			}
+		}
 		thinking = &pluginapi.ThinkingSupport{
 			DynamicAllowed: true,
-			Levels:         append([]string(nil), m.ThinkingLevels...),
+			Levels:         levels,
 		}
 		if m.ThinkingBudget != nil {
 			if m.ThinkingBudget.Min != nil {
@@ -569,13 +790,13 @@ func convertAIStudioModel(m aistudio.Model) pluginapi.ModelInfo {
 
 	inputModalities := []string{"text", "image", "audio", "video", "pdf"}
 	outputModalities := []string{"text"}
-	if m.Capabilities["image_generation"] || strings.Contains(id, "image") || strings.Contains(id, "imagen") {
+	if m.Capabilities["image_route"] || m.Capabilities["image_generation"] || strings.Contains(id, "image") || strings.Contains(id, "imagen") {
 		outputModalities = append(outputModalities, "image")
 	}
-	if m.Capabilities["tts"] || strings.Contains(id, "tts") {
+	if m.Capabilities["speech_route"] || m.Capabilities["music_route"] || m.Capabilities["tts"] || strings.Contains(id, "tts") {
 		outputModalities = []string{"audio"}
 	}
-	if m.Capabilities["video_generation"] || strings.Contains(id, "veo") {
+	if m.Capabilities["video_route"] || m.Capabilities["video_generation"] || strings.Contains(id, "veo") {
 		outputModalities = []string{"video"}
 	}
 
@@ -876,6 +1097,27 @@ func (p *Plugin) isModelExcluded(modelID string) bool {
 	if clean == "" {
 		return false
 	}
+	candidates := []string{clean}
+	norm := strings.ToLower(strings.TrimPrefix(p.normalizeHyphenThinkingModel(clean), "models/"))
+	if norm != "" && norm != clean {
+		candidates = append(candidates, norm)
+	}
+	base, _ := aistudio.CutOneMillionContext(norm)
+	if stripped, _, err := aistudio.ApplyModelSuffix(base, aistudio.GenerationConfig{}); err == nil && stripped != "" {
+		base = stripped
+	}
+	base = strings.TrimSuffix(base, "-search")
+	if base != "" && base != clean && base != norm {
+		candidates = append(candidates, base)
+	}
+	matchesExcluded := func(rules []string) bool {
+		for _, cand := range candidates {
+			if matchesAnyModelPattern(cand, rules) {
+				return true
+			}
+		}
+		return false
+	}
 	var globalRules []string
 	p.excludedMu.RLock()
 	for _, key := range []string{ProviderID, "aistudio", "google-aistudio"} {
@@ -907,7 +1149,7 @@ func (p *Plugin) isModelExcluded(modelID string) bool {
 				if len(rules) == 0 {
 					rules = globalRules
 				}
-				if matchesAnyModelPattern(clean, rules) {
+				if matchesExcluded(rules) {
 					excludedCount++
 				}
 			}
@@ -920,13 +1162,13 @@ func (p *Plugin) isModelExcluded(modelID string) bool {
 	if len(allAccountRules) > 0 {
 		excludedCount := 0
 		for _, rules := range allAccountRules {
-			if matchesAnyModelPattern(clean, rules) {
+			if matchesExcluded(rules) {
 				excludedCount++
 			}
 		}
 		return excludedCount == len(allAccountRules)
 	}
-	return matchesAnyModelPattern(clean, globalRules)
+	return matchesExcluded(globalRules)
 }
 
 func matchesAnyModelPattern(modelID string, patterns []string) bool {

@@ -230,26 +230,42 @@ func (d *AdaptiveLoginDriver) Login(ctx context.Context, request IsolatedLoginRe
 		return chrome.Login(ctx, request)
 	}
 
-	d.log("INFO", "检测到本机 Camoufox，启用账户指纹隔离登录",
+	var stateJSON []byte
+	if request.ReuseSession && (len(request.StorageState.Cookies) > 0 || len(request.StorageState.Origins) > 0) {
+		if encoded, mErr := json.Marshal(request.StorageState); mErr == nil {
+			stateJSON = encoded
+		}
+	}
+	loginMsg := "检测到本机 Camoufox，启用账户指纹隔离登录"
+	if request.ReuseSession {
+		loginMsg = "检测到本机 Camoufox，复用账户持久化指纹与登录信息进行隔离重登"
+	}
+	d.log("INFO", loginMsg,
 		"path", install.Path,
 		"version", install.Version,
 		"source", install.Source,
 		"same_major", install.SameMajor,
 		"bidi_stealth", install.BiDiStealth,
 		"windows_fonts", install.HasWindowsFonts,
+		"reuse_session", request.ReuseSession,
+		"reuse_cookies", len(request.StorageState.Cookies),
 	)
 	if install.Warning != "" {
 		d.log("WARN", "本机 Camoufox 兼容性提示", "warning", install.Warning)
 	}
 
 	foxResult, err := loginFox(ctx, camoufoxnative.LoginOptions{
-		ExecutablePath: install.Path,
-		Build:          install.BuildInfo,
-		Directory:      request.Directory,
-		Locale:         request.Locale,
-		Timezone:       request.Timezone,
-		Proxy:          request.Proxy,
-		Timeout:        timeout,
+		ExecutablePath:   install.Path,
+		Build:            install.BuildInfo,
+		Directory:        request.Directory,
+		Email:            request.Email,
+		AuthUser:         request.AuthUser,
+		StorageStateJSON: stateJSON,
+		ReuseSession:     request.ReuseSession,
+		Locale:           request.Locale,
+		Timezone:         request.Timezone,
+		Proxy:            request.Proxy,
+		Timeout:          timeout,
 	})
 	if err != nil {
 		var launchErr *camoufoxnative.LaunchError
@@ -287,6 +303,7 @@ func (d *AdaptiveLoginDriver) Login(ctx context.Context, request IsolatedLoginRe
 	res := IsolatedLoginResult{
 		StorageState: state,
 		Email:        email,
+		PageURL:      foxResult.PageURL,
 		VerifiedAt:   foxResult.VerifiedAt,
 		DriveError:   foxResult.DriveError,
 		CloseError:   foxResult.CloseError,

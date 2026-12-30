@@ -196,7 +196,7 @@ func statusFromError(err error) int {
 	if errors.As(err, &notReady) {
 		return http.StatusServiceUnavailable
 	}
-	if errors.Is(err, aistudio.ErrNoEligibleAccount) || errors.Is(err, aistudio.ErrInvalidArgument) {
+	if errors.Is(err, aistudio.ErrNoEligibleAccount) || errors.Is(err, aistudio.ErrInvalidArgument) || errors.Is(err, aistudio.ErrModelMethodNotSupported) {
 		return http.StatusBadRequest
 	}
 	if errors.Is(err, aistudio.ErrModelNotFound) {
@@ -630,6 +630,9 @@ func writeAdminError(w http.ResponseWriter, status int, code string, message str
 func openAIErrorCode(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "request_canceled"
+	}
+	if errors.Is(err, aistudio.ErrModelMethodNotSupported) {
+		return "invalid_request"
 	}
 	if errors.Is(err, aistudio.ErrModelNotFound) {
 		return "model_not_found"

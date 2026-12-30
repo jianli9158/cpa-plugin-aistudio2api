@@ -16,6 +16,13 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
+type testModelMethodError string
+
+func (e testModelMethodError) Error() string { return string(e) }
+func (e testModelMethodError) Is(target error) bool {
+	return target == aistudio.ErrModelMethodNotSupported || target == aistudio.ErrModelNotFound
+}
+
 // TestPublicErrorReason 验证公开错误为英文且不含账户邮箱，上游错误给出上游原始消息，5xx 带官方英文开头，请求记录保留完整原因
 func TestPublicErrorReason(t *testing.T) {
 	cases := []struct {
@@ -65,6 +72,11 @@ func TestPublicErrorReason(t *testing.T) {
 			name:   "参数无效",
 			err:    fmt.Errorf("%w: media_resolution 必须是 low、medium 或 high", aistudio.ErrInvalidArgument),
 			status: http.StatusBadRequest, contains: "media_resolution",
+		},
+		{
+			name:   "模型方法不支持返回400不误触404冷却",
+			err:    testModelMethodError("模型 gemini-decision-1 不支持 generateContent 方法，可调用 ListModels 查看各模型支持的方法"),
+			status: http.StatusBadRequest, contains: "gemini-decision-1",
 		},
 	}
 	for _, test := range cases {

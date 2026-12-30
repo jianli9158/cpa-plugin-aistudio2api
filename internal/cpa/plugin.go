@@ -375,6 +375,12 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Description: "存在可用账户时自动路由无前缀的 AI Studio 模型（Playground 与 Build 通道）",
 				},
 				{
+					Name:        "search_model_aliases",
+					Type:        pluginapi.ConfigFieldTypeBoolean,
+					Default:     true,
+					Description: "仅为支持 Google 搜索的主力 Gemini 对话模型注册 -search 快捷型号（不含生图、Agent、Lite、Gemma、-latest 等非主力模型）",
+				},
+				{
 					Name:        "enable_assistant_models",
 					Type:        pluginapi.ConfigFieldTypeBoolean,
 					Default:     false,
@@ -443,8 +449,8 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 				{
 					Name:        "first_event_timeout",
 					Type:        pluginapi.ConfigFieldTypeString,
-					Default:     "off",
-					Description: "单次尝试等待上游首个事件的超时时间（off 表示不限制，或填写正整数秒，如 30；超时后自动换号重试）",
+					Default:     "45",
+					Description: "单次尝试等待上游首个事件的超时时间（默认 45 秒，自动豁免 Deep Research 等后台/Agent 任务；填 off 表示不限制，或填写正整数秒；超时后自动换号重试）",
 				},
 				{
 					Name:        "reply_tool",

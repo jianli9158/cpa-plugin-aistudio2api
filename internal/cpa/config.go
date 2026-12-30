@@ -29,7 +29,7 @@ func expandTildePath(raw string) string {
 
 const (
 	PluginID      = "aistudio2api"
-	PluginVersion = "1.4.1"
+	PluginVersion = "1.4.2"
 	ProviderID    = "aistudio2api"
 )
 
@@ -452,7 +452,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 		firstEventTimeout = strings.ToLower(strings.TrimSpace(os.Getenv("FIRST_EVENT_TIMEOUT")))
 	}
 	if firstEventTimeout == "" {
-		firstEventTimeout = config.FirstEventTimeoutOff
+		// 默认启用 45 秒首事件超时保护（自动豁免 Deep Research 等后台/Agent 模型），
+		// 避免上游偶发静默挂起（如 googleSearch 120s 无响应）长期卡死客户端，超时后自动切换其他可用账号重试。
+		firstEventTimeout = "45"
 	}
 	if _, err := config.ParseFirstEventTimeout(firstEventTimeout); err == nil {
 		cfg.FirstEventTimeout = firstEventTimeout

@@ -279,9 +279,14 @@ func (s StorageState) BoundCookieLifetime(session BoundSession, now time.Time) t
 	return lifetime
 }
 
-// IsolatedLoginRequest 描述独立浏览器登录所需的稳定环境，View 不为空时登录画面显示在管理页登录窗口
+// IsolatedLoginRequest 描述独立浏览器登录所需的稳定环境，View 不为空时登录画面显示在管理页登录窗口；
+// ReuseSession 为真时复用已有账户的 StorageState（Cookie / localStorage）、会话序号与邮箱提示进行隔离重登
 type IsolatedLoginRequest struct {
 	Directory          string
+	Email              string
+	AuthUser           int
+	StorageState       StorageState
+	ReuseSession       bool
 	Proxy              string
 	Locale             string
 	Timezone           string
@@ -296,6 +301,7 @@ type IsolatedLoginRequest struct {
 type IsolatedLoginResult struct {
 	StorageState        StorageState
 	Email               string
+	PageURL             string
 	VerifiedAt          time.Time
 	DriveError          string
 	CloseError          string

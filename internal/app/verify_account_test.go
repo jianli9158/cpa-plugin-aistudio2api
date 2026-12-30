@@ -152,3 +152,41 @@ func TestVerifyAccountReusesPersistedFingerprintAndSyncsCookies(t *testing.T) {
 		t.Fatalf("persisted camoufox-fingerprint.json must remain unchanged after verify cookie sync")
 	}
 }
+
+func TestPrepareReloginStorageState(t *testing.T) {
+	state := aistudio.StorageState{
+		Cookies: []aistudio.StateCookie{
+			{Name: "ACCOUNT_CHOOSER", Value: "chooser", Domain: "accounts.google.com", Path: "/"},
+			{Name: "LSID", Value: "lsid", Domain: "accounts.google.com", Path: "/"},
+			{Name: "SMSV", Value: "smsv", Domain: "accounts.google.com", Path: "/"},
+			{Name: "NID", Value: "nid", Domain: ".google.com", Path: "/"},
+			{Name: "SID", Value: "stale-sid", Domain: ".google.com", Path: "/"},
+			{Name: "SAPISID", Value: "stale-sapisid", Domain: ".google.com", Path: "/"},
+			{Name: "__Secure-1PSID", Value: "stale-1psid", Domain: ".google.com", Path: "/"},
+		},
+		Origins: []aistudio.StorageOrigin{{Origin: "https://aistudio.google.com"}},
+	}
+
+	// Ready account keeps full session state
+	full := prepareReloginStorageState(state, false)
+	if len(full.Cookies) != len(state.Cookies) || len(full.Origins) != 1 {
+		t.Fatalf("expected full cookies preserved for active account, got %d cookies", len(full.Cookies))
+	}
+
+	// Expired (auth_required) account drops stale .google.com session cookies while retaining accounts.google.com + NID
+	cleaned := prepareReloginStorageState(state, true)
+	names := make(map[string]bool, len(cleaned.Cookies))
+	for _, c := range cleaned.Cookies {
+		names[c.Name] = true
+	}
+	for _, mustKeep := range []string{"ACCOUNT_CHOOSER", "LSID", "SMSV", "NID"} {
+		if !names[mustKeep] {
+			t.Fatalf("expected %s retained during auth_required relogin, got %+v", mustKeep, names)
+		}
+	}
+	for _, mustDrop := range []string{"SID", "SAPISID", "__Secure-1PSID"} {
+		if names[mustDrop] {
+			t.Fatalf("expected stale %s dropped during auth_required relogin, got %+v", mustDrop, names)
+		}
+	}
+}

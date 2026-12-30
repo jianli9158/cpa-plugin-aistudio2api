@@ -46,6 +46,10 @@ var errElementMissing = errors.New("页面元素不存在")
 
 // authorizeDrive 在官网确认账户已授权 Google Drive，未授权时完成官网 OAuth 同意
 func (session *loginSession) authorizeDrive(ctx context.Context, email string, observedStatus int) error {
+	return session.authorizeDriveForAuthUser(ctx, email, observedStatus, 0)
+}
+
+func (session *loginSession) authorizeDriveForAuthUser(ctx context.Context, email string, observedStatus int, authUser int) error {
 	ctx, cancel := context.WithTimeout(ctx, driveConsentTimeout)
 	defer cancel()
 
@@ -72,7 +76,7 @@ func (session *loginSession) authorizeDrive(ctx context.Context, email string, o
 	if status != http.StatusUnauthorized {
 		return fmt.Errorf("GenerateAccessToken 返回 HTTP %d", status)
 	}
-	if err := session.navigate(ctx, aiStudioOrigin+"/library"); err != nil {
+	if err := session.navigate(ctx, LibraryURLForAuthUser(authUser)); err != nil {
 		return err
 	}
 	known, err := session.topLevelContexts(ctx)
@@ -95,7 +99,7 @@ func (session *loginSession) authorizeDrive(ctx context.Context, email string, o
 		return err
 	}
 	session.client.accessTokenStatus.Store(0)
-	if err := session.navigate(ctx, aiStudioOrigin+"/prompts/new_chat"); err != nil {
+	if err := session.navigate(ctx, NewChatURLForAuthUser(authUser)); err != nil {
 		return err
 	}
 	status, err = session.waitAccessTokenStatus(ctx)
