@@ -741,6 +741,15 @@ func (p *Plugin) collectRawCatalogModels(accountID string) []aistudio.Model {
 	return filterVisibleModels(defaultFallbackModels(), allowAssistant, hidden)
 }
 
+func normalizePluginThinkingLevel(level string) string {
+	switch norm := strings.ToLower(strings.TrimSpace(level)); norm {
+	case "extra_high", "extra-high":
+		return "xhigh"
+	default:
+		return norm
+	}
+}
+
 func convertAIStudioModel(m aistudio.Model) pluginapi.ModelInfo {
 	id := strings.TrimPrefix(strings.TrimSpace(m.ID), "models/")
 	if id == "" {
@@ -765,7 +774,8 @@ func convertAIStudioModel(m aistudio.Model) pluginapi.ModelInfo {
 	if m.ThinkingBudget != nil || len(m.ThinkingLevels) > 0 {
 		levels := make([]string, 0, len(m.ThinkingLevels))
 		for _, lvl := range m.ThinkingLevels {
-			if norm := strings.ToLower(strings.TrimSpace(lvl)); norm != "" {
+			norm := normalizePluginThinkingLevel(lvl)
+			if norm != "" && !slices.Contains(levels, norm) {
 				levels = append(levels, norm)
 			}
 		}

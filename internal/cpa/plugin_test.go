@@ -1733,8 +1733,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.4.3" {
-		t.Fatalf("expected plugin version 1.4.3, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.4.4" {
+		t.Fatalf("expected plugin version 1.4.4, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -2628,19 +2628,31 @@ func TestHyphenThinkingSuffixRoutingAndLowercaseThinkingLevels(t *testing.T) {
 	if err != nil {
 		t.Fatalf("model.for_auth failed: %v", err)
 	}
-	var flashModel *pluginapi.ModelInfo
+	var flashModel, neonModel, neonSearchModel *pluginapi.ModelInfo
 	hasFlashSearch := false
 	for _, m := range forAuthRes.(pluginapi.ModelResponse).Models {
-		if m.ID == "gemini-3.8-flash" {
+		switch m.ID {
+		case "gemini-3.8-flash":
 			mc := m
 			flashModel = &mc
-		}
-		if m.ID == "gemini-3.8-flash-search" {
+		case "gemini-3.8-flash-search":
 			hasFlashSearch = true
+		case "gemini-4-neon":
+			mc := m
+			neonModel = &mc
+		case "gemini-4-neon-search":
+			mc := m
+			neonSearchModel = &mc
 		}
 	}
 	if flashModel == nil || flashModel.Thinking == nil || !slices.Equal(flashModel.Thinking.Levels, []string{"low", "medium", "high"}) {
 		t.Fatalf("expected lowercased Thinking.Levels [low medium high], got %+v", flashModel)
+	}
+	if neonModel == nil || neonModel.Thinking == nil || !slices.Equal(neonModel.Thinking.Levels, []string{"low", "medium", "high", "xhigh"}) {
+		t.Fatalf("expected EXTRA_HIGH mapped to xhigh in Thinking.Levels [low medium high xhigh], got %+v", neonModel)
+	}
+	if neonSearchModel == nil || neonSearchModel.Thinking == nil || !slices.Equal(neonSearchModel.Thinking.Levels, []string{"low", "medium", "high", "xhigh"}) {
+		t.Fatalf("expected gemini-4-neon-search Thinking.Levels [low medium high xhigh], got %+v", neonSearchModel)
 	}
 	if !hasFlashSearch {
 		t.Fatalf("expected gemini-3.8-flash-search registered when capability google_search is set")
