@@ -192,6 +192,14 @@ func (p *Plugin) hasHostCall() bool {
 	return has
 }
 
+func isResponsesCompactAlt(alt string) bool {
+	trimmed := strings.TrimSpace(alt)
+	trimmed = strings.TrimPrefix(trimmed, "/")
+	trimmed = strings.TrimPrefix(trimmed, "v1/")
+	trimmed = strings.TrimSuffix(trimmed, "/")
+	return strings.EqualFold(trimmed, "responses/compact")
+}
+
 func (p *Plugin) buildInternalHTTPRequest(
 	ctx context.Context,
 	req pluginapi.ExecutorRequest,
@@ -203,9 +211,13 @@ func (p *Plugin) buildInternalHTTPRequest(
 	cleanModel = strings.TrimPrefix(p.normalizeHyphenThinkingModel(cleanModel), "models/")
 
 	body := req.Payload
+	compactAlt := isResponsesCompactAlt(req.Alt)
 	format := strings.ToLower(strings.TrimSpace(req.Format))
 	if format == "" {
 		format = strings.ToLower(strings.TrimSpace(req.SourceFormat))
+	}
+	if format == "" && compactAlt {
+		format = "openai-response"
 	}
 
 	targetPath := "/v1/chat/completions"
@@ -279,8 +291,18 @@ func (p *Plugin) buildInternalHTTPRequest(
 				cleanModel = strings.TrimPrefix(p.normalizeHyphenThinkingModel(cleanModel), "models/")
 			}
 		}
-		targetPath = "/v1/responses"
-		body = patchJSONModelAndStream(body, cleanModel, true, true, stream)
+		if compactAlt {
+			targetPath = "/v1/responses/compact"
+			body = patchJSONModelAndStream(body, cleanModel, true, false, false)
+			if len(body) > 0 && gjson.GetBytes(body, "stream").Exists() {
+				if updated, err := sjson.DeleteBytes(body, "stream"); err == nil {
+					body = updated
+				}
+			}
+		} else {
+			targetPath = "/v1/responses"
+			body = patchJSONModelAndStream(body, cleanModel, true, true, stream)
+		}
 
 	default:
 		var hasQuestions, hasMessages, hasInput, hasPrompt, hasVoice bool
