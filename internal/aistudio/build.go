@@ -95,7 +95,7 @@ func EncodeBuildGenerateRequest(request GenerateRequest, defaults GenerationDefa
 	if len(toolConfig) > 0 {
 		body["toolConfig"] = toolConfig
 	}
-	config, err := encodeBuildGenerationConfig(request.Config, defaults)
+	config, err := encodeBuildGenerationConfig(request.Config, defaults, unary)
 	if err != nil {
 		return "", nil, err
 	}
@@ -474,7 +474,7 @@ func encodeBuildTools(tools Tools) ([]any, error) {
 }
 
 // encodeBuildGenerationConfig 把有效生成配置编码为 Gemini API generationConfig
-func encodeBuildGenerationConfig(config GenerationConfig, defaults GenerationDefaults) (map[string]any, error) {
+func encodeBuildGenerationConfig(config GenerationConfig, defaults GenerationDefaults, unary bool) (map[string]any, error) {
 	defaults.ContinuedOutputTokens = 0
 	settings, err := resolveGenerationSettings(config, defaults)
 	if err != nil {
@@ -559,7 +559,9 @@ func encodeBuildGenerationConfig(config GenerationConfig, defaults GenerationDef
 		encoded["speechConfig"] = speechConfig
 	}
 	if thinking := settings.thinking; thinking != nil {
-		thinkingConfig := map[string]any{"includeThoughts": !config.HideThinking}
+		// 流式请求始终向上游开启思考帧，确保深度思考期间可持续触发上游首事件与保活信号，
+		// HideThinking 仍由 generate.go 在本地对客户端隐藏思考内容并保留 ThoughtSignature。
+		thinkingConfig := map[string]any{"includeThoughts": !config.HideThinking || !unary}
 		if thinking.budget != nil {
 			thinkingConfig["thinkingBudget"] = *thinking.budget
 		}
