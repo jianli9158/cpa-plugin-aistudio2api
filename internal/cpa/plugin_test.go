@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -1194,8 +1196,9 @@ func TestWebUISessionStorageLogsLimitAndHostLogBridge(t *testing.T) {
 		"隔离重登",
 		"document.hidden",
 		"visibilitychange",
-		"/v8/management/plugins",
-		"/v8/management/plugin-routes/",
+		"MGMT_V8_BASE = '/v8/management'",
+		"MGMT_V8_PLUGIN_ROUTES_BASE = MGMT_V8_BASE + '/plugin-routes'",
+		"MGMT_V8_BASE + '/plugins'",
 		"X-CPA-Plugin-Generation",
 		"X-CPA-Plugin-SHA256",
 		"/aistudio2api/logs?limit=80",
@@ -1807,8 +1810,8 @@ func TestBuildChatProtocolAndAccountsAndTranscriptionsEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rawReg, &parsedReg); err != nil {
 		t.Fatalf("decode registration: %v", err)
 	}
-	if parsedReg.Metadata.Version != "1.6.0" {
-		t.Fatalf("expected plugin version 1.6.0, got %q", parsedReg.Metadata.Version)
+	if parsedReg.Metadata.Version != "1.6.1" {
+		t.Fatalf("expected plugin version 1.6.1, got %q", parsedReg.Metadata.Version)
 	}
 	fields := make(map[string]bool, len(parsedReg.Metadata.ConfigFields))
 	for _, f := range parsedReg.Metadata.ConfigFields {
@@ -3118,5 +3121,130 @@ func TestManagementV8RoutesAndResourceBasePath(t *testing.T) {
 	}
 	if got := startRes2.(pluginapi.AuthLoginStartResponse).URL; got != "http://127.0.0.1:8317/custom/resource/plugins/aistudio2api/accounts" {
 		t.Fatalf("expected custom resource URL from snake_case resource_base_path, got %q", got)
+	}
+}
+
+func TestWebUIResilientToOhMyCPARebasing(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
+
+	p := cpa.NewPlugin(nil)
+	defer func() { _, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil) }()
+
+	cfgYAML := []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n")
+	regReq, _ := json.Marshal(map[string]any{
+		"config_yaml":    cfgYAML,
+		"schema_version": pluginabi.SchemaVersion,
+	})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatalf("plugin.register failed: %v", err)
+	}
+
+	reqRaw, _ := json.Marshal(pluginapi.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/resource/plugins/aistudio2api/accounts",
+	})
+	resRaw, err := p.HandleMethod(pluginabi.MethodManagementHandle, reqRaw)
+	if err != nil {
+		t.Fatalf("management.handle UI failed: %v", err)
+	}
+	htmlBody := string(resRaw.(pluginapi.ManagementResponse).Body)
+
+	// Exact regex used by oh-my-cpa internal/api/management_plugin_host.go rebasePluginReferences.
+	pluginHostRef := regexp.MustCompile(`(^|[^A-Za-z0-9_.:/\\-])(/(?:v0/resource/plugins|v[08]/management)/)`)
+	if loc := pluginHostRef.FindStringSubmatchIndex(htmlBody); loc != nil {
+		t.Fatalf("WebUI HTML contains literal matched by oh-my-cpa rebasePluginReferences: %q", htmlBody[loc[0]:loc[1]])
+	}
+
+	rebasedHTML := pluginHostRef.ReplaceAllString(htmlBody, "${1}/api/v1/plugin-host${2}")
+	scriptStart := strings.Index(rebasedHTML, "<script>")
+	scriptEnd := strings.LastIndex(rebasedHTML, "</script>")
+	if scriptStart < 0 || scriptEnd <= scriptStart {
+		t.Fatalf("failed to locate inline <script> in WebUI HTML")
+	}
+	inlineJS := rebasedHTML[scriptStart+len("<script>") : scriptEnd]
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		return
+	}
+	harness := `
+const vm = require('vm');
+const calls = [];
+const elements = new Map();
+function getEl(id) {
+  if (!elements.has(id)) {
+    elements.set(id, { id, value: id === 'mgmtKey' ? 'test-mgmt-key' : '', textContent: '', innerHTML: '', className: '', style: {}, dataset: {}, focus() {}, setAttribute() {}, getAttribute() { return ''; }, addEventListener() {} });
+  }
+  return elements.get(id);
+}
+const ctx = {
+  console, setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  URL, URLSearchParams, Map, Set, Date, Array, Object, String, Number, Boolean, Error, RegExp, JSON, Promise, Math,
+  navigator: { language: 'en' },
+  location: { origin: 'http://127.0.0.1:8080', pathname: '/api/v1/plugin-host/v0/resource/plugins/aistudio2api/accounts', search: '', hash: '', href: 'http://127.0.0.1:8080/api/v1/plugin-host/v0/resource/plugins/aistudio2api/accounts', reload() {} },
+  history: { replaceState() {}, pushState() {} },
+  localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  document: {
+    hidden: false,
+    documentElement: { lang: 'en' },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: () => {}
+  },
+  fetch: async (url, opts) => {
+    const rawUrl = String(url);
+    const rebasedUrl = /^\/v[08]\/management\//.test(rawUrl) ? '/api/v1/plugin-host' + rawUrl : rawUrl;
+    calls.push({ url: rawUrl, rebasedUrl, method: (opts && opts.method) || 'GET', headers: (opts && opts.headers) || {} });
+    if (rebasedUrl === '/api/v1/plugin-host/v8/management/plugins') {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          plugins: [{
+            id: 'aistudio2api',
+            enabled: true,
+            fused: false,
+            runtime_generation: 42,
+            artifact_sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            management_routes: [{ method: 'GET', path: '/v0/management/aistudio2api/status' }]
+          }]
+        })
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ status: { state: 'RUNNING', running: true }, accounts: [], cooldowns: [], logs: [] }) };
+  }
+};
+ctx.window = ctx;
+ctx.self = ctx;
+ctx.globalThis = ctx;
+vm.createContext(ctx);
+vm.runInContext(process.env.WEBUI_JS, ctx);
+(async () => {
+  await ctx.apiCall('/aistudio2api/status');
+  await ctx.apiCall('/v0/management/aistudio2api/status');
+  await ctx.apiCall('/v8/management/plugin-routes/aistudio2api/aistudio2api/status');
+  await ctx.apiCall('/api/v1/plugin-host/v0/management/aistudio2api/status');
+  const statusCalls = calls.filter(c => c.url.includes('status'));
+  for (const c of statusCalls) {
+    if (c.url !== '/v8/management/plugin-routes/aistudio2api/aistudio2api/status' ||
+        c.rebasedUrl !== '/api/v1/plugin-host/v8/management/plugin-routes/aistudio2api/aistudio2api/status') {
+      throw new Error('unexpected status URL: ' + JSON.stringify(c));
+    }
+    if (c.headers['X-CPA-Plugin-Generation'] !== '42') {
+      throw new Error('missing generation header: ' + JSON.stringify(c.headers));
+    }
+  }
+  const pluginsCalls = calls.filter(c => c.url === '/v8/management/plugins');
+  if (pluginsCalls.length < 1) {
+    throw new Error('expected /v8/management/plugins discovery call, got: ' + JSON.stringify(calls));
+  }
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	cmd := exec.Command(nodeBin, "-e", harness)
+	cmd.Env = append(os.Environ(), "WEBUI_JS="+inlineJS)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("rebased WebUI JS execution failed: %v\n%s", err, string(out))
 	}
 }

@@ -1071,6 +1071,9 @@ function getKey() {
 }
 
 const PLUGIN_ID = 'aistudio2api';
+const MGMT_V0_BASE = '/v0/management';
+const MGMT_V8_BASE = '/v8/management';
+const MGMT_V8_PLUGIN_ROUTES_BASE = MGMT_V8_BASE + '/plugin-routes';
 let pluginRouteState = null;
 let pluginRoutePromise = null;
 
@@ -1079,9 +1082,22 @@ function resetPluginRouteContext() {
   pluginRoutePromise = null;
 }
 
-function normalizePluginSubpath(path) {
+function stripPluginHostPrefix(path) {
   let clean = String(path || '').trim();
-  const prefixes = ['/v8/management/plugin-routes/' + PLUGIN_ID, '/v8/management', '/v0/management'];
+  for (const base of [MGMT_V8_BASE, MGMT_V0_BASE]) {
+    const marker = base + '/';
+    const idx = clean.indexOf(marker);
+    if (idx > 0) {
+      clean = clean.slice(idx);
+      break;
+    }
+  }
+  return clean;
+}
+
+function normalizePluginSubpath(path) {
+  let clean = stripPluginHostPrefix(path);
+  const prefixes = [MGMT_V8_PLUGIN_ROUTES_BASE + '/' + PLUGIN_ID, MGMT_V8_BASE, MGMT_V0_BASE];
   for (const prefix of prefixes) {
     if (clean.startsWith(prefix + '/')) {
       clean = clean.slice(prefix.length);
@@ -1095,7 +1111,7 @@ async function resolvePluginRouteContext(key, forceRefresh = false) {
   if (!forceRefresh && pluginRouteState) return pluginRouteState;
   if (!forceRefresh && pluginRoutePromise) return pluginRoutePromise;
   const run = (async () => {
-    const res = await fetch('/v8/management/plugins', {
+    const res = await fetch(MGMT_V8_BASE + '/plugins', {
       method: 'GET',
       cache: 'no-store',
       headers: {
@@ -1178,9 +1194,10 @@ function showToast(msg, isErr) {
 }
 
 async function apiCall(path, method = 'GET', body = null) {
-  const subpath = normalizePluginSubpath(path);
+  const cleanPath = stripPluginHostPrefix(path);
+  const subpath = normalizePluginSubpath(cleanPath);
   const isPluginRoute = subpath.startsWith('/' + PLUGIN_ID + '/');
-  const isMgmtRoute = isPluginRoute || path.startsWith('/v8/management/') || path.startsWith('/v0/management/');
+  const isMgmtRoute = isPluginRoute || cleanPath.startsWith(MGMT_V8_BASE + '/') || cleanPath.startsWith(MGMT_V0_BASE + '/');
   const key = getKey();
   if (isMgmtRoute) {
     if (!key) {
@@ -1209,14 +1226,14 @@ async function apiCall(path, method = 'GET', body = null) {
     if (isPluginRoute) {
       const routeCtx = await resolvePluginRouteContext(key, forceRefresh);
       if (routeCtx.mode === 'v8') {
-        targetUrl = '/v8/management/plugin-routes/' + PLUGIN_ID + subpath;
+        targetUrl = MGMT_V8_PLUGIN_ROUTES_BASE + '/' + PLUGIN_ID + subpath;
         headers['X-CPA-Plugin-Generation'] = routeCtx.generation;
         if (routeCtx.sha256) {
           headers['X-CPA-Plugin-SHA256'] = routeCtx.sha256;
         }
         usedV8Scoped = true;
       } else {
-        targetUrl = '/v0/management' + subpath;
+        targetUrl = MGMT_V0_BASE + subpath;
       }
     }
     const opts = { method, headers, cache: 'no-store' };
